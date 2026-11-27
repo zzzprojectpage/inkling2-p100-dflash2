@@ -1,0 +1,62 @@
+From 06abbe0b666ea7737bca2b5cc7006439592c4da7 Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Fri, 27 Nov 2026 13:55:59 +0200
+Subject: [PATCH] serve: Inkling 2's own reasoning effort levels (none 0,
+ minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh/max 0.99) instead of the
+ generic high/max -> xhigh, minimal -> off
+
+---
+ serve/frontend.py |  4 +++-
+ serve/server.py   | 14 ++++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/serve/frontend.py b/serve/frontend.py
+index e072a005..83f4ef9d 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -150,7 +150,9 @@ def effort_kwargs(value) -> dict:
+     if key not in EFFORT:
+         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+     level = EFFORT[key]
+-    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
++    # local: the client's own level rides along (render_prompt drops it); Inkling 2's template has a scale of its own
++    # (none 0, minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh / max 0.99) that the map above would fold together
++    return {"enable_thinking": False, "_effort_raw": key} if level is None else {"reasoning_effort": level, "_effort_raw": key}
+ 
+ 
+ def budget_effort(tokens) -> dict:
+diff --git a/serve/server.py b/serve/server.py
+index 3fa983e2..ba299c3d 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -182,6 +182,10 @@ def closed_with(text: str, think_end: str) -> str:
+ # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
+ # low-effort instruction in place of the xhigh one.  Both off by default.
+ HIGH_EFFORT = EFFORT_TEXT["xhigh"]
++# local: a client's reasoning effort -> Inkling 2's chat_template.jinja level (its effort_map: none 0.0, minimal 0.1,
++# low 0.2, medium 0.7, high 0.9, xhigh 0.99, max 0.99)
++INKLING2_EFFORT = {"none": "none", "off": "none", "disabled": "none", "false": "none", "minimal": "minimal",
++                   "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "maximum": "max"}
+ LOW_EFFORT = EFFORT_TEXT["low"]
+ LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
+ LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+@@ -4536,6 +4540,16 @@ class Service:
+         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
+         if not messages:                               # Qwen's template says so; Gemma 4's and GLM's render a prompt
+             raise ValueError("No messages provided.")
++        kwargs = dict(kwargs)
++        raw = kwargs.pop("_effort_raw", None)
++        if self.call_format == "inkling2" and raw in INKLING2_EFFORT:   # local: Inkling 2's own levels, as asked
++            level = INKLING2_EFFORT[raw]
++            if level == "none":
++                kwargs["enable_thinking"] = False
++                kwargs.pop("reasoning_effort", None)
++            else:
++                kwargs["enable_thinking"] = True
++                kwargs["reasoning_effort"] = level
+         effort = kwargs.get("reasoning_effort")
+         off = kwargs.get("enable_thinking") is False
+         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
+-- 
+2.43.0
+

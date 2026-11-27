@@ -3,7 +3,7 @@
 Thinking Machines Lab's **Inkling-2-Mini** (26B looped MoE, 128 experts), in **ISTA-DASLab's GSQ-RCO IQ3_S** quant
 ([ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF), 11.4 GB,
 99.2% of the base model on their AIME25 / GPQA-Diamond / LiveCodeBench average), served on **one Tesla P100 16 GB** at
-**58-74 tok/s**, with pictures, 256K context and the **DFlash 2** drafter
+**58-74 tok/s**, with pictures, a 128K context (tested up to 228K) and the **DFlash 2** drafter
 ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) ported into the engine.
 
 The engine is the [PolyStrata-Inkling2](https://github.com/KurrynDev13/PolyStrata-Inkling2) fork of
@@ -63,8 +63,13 @@ python3 tools/chat.py 8080 "Write a Python LRU cache class." --max 400 --effort 
 python3 tools/chat.py 8080 "What is in this picture?" --image some.png --effort none
 ```
 
-Model name `inkling`; `reasoning_effort` none / low / medium / high / xhigh (Inkling still thinks a little at
-"none"); temperature 1.0 and top-p 1.0 are the model card's defaults and the config's.
+Model name `inkling`. `reasoning_effort` takes Inkling's own levels: none 0, minimal 0.1, low 0.2, medium 0.7,
+high 0.9, xhigh 0.99, max 0.99 (its template's scale; xhigh and max are the same; Inkling still thinks a little at
+"none"). The fork's server folded them Qwen-style (high and max -> 0.99, minimal -> off); `patches/polystrata/0007`
+passes them through. Temperature 1.0 and top-p 1.0 are the model card's defaults and the config's.
+
+The config serves 131,072 tokens of context (`--max-context`); 262144 works too (a 227,771-token prompt was tested),
+but past ~150K the attention cache starts pushing experts out of VRAM on a 16 GB card and decoding slows down.
 
 ### Next to other models (llama-swap)
 
@@ -74,6 +79,8 @@ Model name `inkling`; `reasoning_effort` none / low / medium / high / xhigh (Ink
   inkling:
     name: "Inkling-2-Mini IQ3_S (ISTA-DASLab GSQ-RCO)"
     cmd: /path/to/inkling-launch /path/to/inkling-iq3s.json ${PORT}
+    metadata:
+      reasoning: [off, minimal, low, medium, high, xhigh, max]   # e.g. for a script that turns this into OpenCode variants
     ttl: 0
 ```
 
@@ -142,7 +149,7 @@ The full 8-row block as trained (`STRATA_INK_DF2_FULL=1`) with 3 drafts checked 
 
 ## What is in this repository
 
-- `patches/polystrata/` - the six engine patches (`git am` on PolyStrata-Inkling2 `fb9880ff`).
+- `patches/polystrata/` - the seven engine patches (`git am` on PolyStrata-Inkling2 `fb9880ff`).
 - `patches/llama.cpp/` - 0001 sm_60 dp4a for the pinned llama.cpp `3cf03257`; 0002 DFlash 2 for Inkling and 0003 the
   same dp4a change for llama.cpp `b12777`.
 - `scripts/` - build, models, DFlash 2 rebuild, serve.
