@@ -8,7 +8,7 @@ mkdir -p "$MODELS"
 "$INK"/venv/bin/hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf mmproj-Inkling-2-Mini-BF16.gguf --local-dir "$MODELS"
 D2="$MODELS/inkling2-dflash2-Q8_0.gguf"
 if [ ! -f "$D2" ]; then
-  curl -fL -o "$D2.part" "${DFLASH2_URL:?set DFLASH2_URL to the release asset (README) or run 2b-make-dflash2.sh}" && mv "$D2.part" "$D2"
+  curl -fL -o "$D2.part" "${DFLASH2_URL:-https://github.com/zzzprojectpage/inkling2-p100-dflash2/releases/download/v1.0/inkling2-dflash2-Q8_0.gguf}" && mv "$D2.part" "$D2"
 fi
 ( cd "$MODELS" && sha256sum -c "$REPO/SHA256SUMS" --ignore-missing )
 # the tokenizer pack the server reads

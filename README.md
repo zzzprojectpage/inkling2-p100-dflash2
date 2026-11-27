@@ -46,15 +46,14 @@ You need: Linux, an NVIDIA card with its driver, **CUDA 12.x** (CUDA 13 cannot b
 ninja (or let the venv bring them), git, curl, python3 3.11+, about 25 GB of disk, 16 GB of VRAM, ~8 GB of free RAM.
 
 ```bash
-git clone <this repository> inkling2-p100-dflash2 && cd inkling2-p100-dflash2
+git clone https://github.com/zzzprojectpage/inkling2-p100-dflash2.git && cd inkling2-p100-dflash2
 nano scripts/env.sh          # INK (engine folder), MODELS (model folder), CUDA_HOME, CUDA_ARCH (60 = P100)
 scripts/1-build.sh           # the fork + patches, llama.cpp pins, the engine and the picture encoder (~20-40 min)
-export DFLASH2_URL=<the inkling2-dflash2-Q8_0.gguf link of this repository's release>
-scripts/2-models.sh          # ISTA IQ3_S + projector (12 GB), the DFlash 2 file, tokenizer pack, server config
+scripts/2-models.sh          # ISTA IQ3_S + projector (12 GB), the DFlash 2 file (this repo's release), tokenizer pack, server config
 scripts/3-serve.sh 8080      # OpenAI API at http://127.0.0.1:8080/v1, Anthropic at /v1/messages, chat page at /
 ```
 
-Instead of downloading the DFlash 2 file, `scripts/2b-make-dflash2.sh` rebuilds it from incoai's checkpoint (needs
+The DFlash 2 file is the [v1.0 release](https://github.com/zzzprojectpage/inkling2-p100-dflash2/releases/tag/v1.0) asset (https://github.com/zzzprojectpage/inkling2-p100-dflash2/releases/download/v1.0/inkling2-dflash2-Q8_0.gguf). Instead of downloading it, `scripts/2b-make-dflash2.sh` rebuilds it from incoai's checkpoint (needs
 ~3 GB of downloads including CPU PyTorch); `2-models.sh` then finds it. `SHA256SUMS` has the files' hashes.
 
 Try it:
