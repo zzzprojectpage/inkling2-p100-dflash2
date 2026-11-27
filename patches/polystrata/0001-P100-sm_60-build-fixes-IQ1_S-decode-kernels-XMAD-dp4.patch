@@ -1,0 +1,324 @@
+From fb8450a3652544e9280547c5c646aa17ba162766 Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Thu, 26 Nov 2026 18:28:10 +0200
+Subject: [PATCH 1/6] P100: sm_60 build fixes, IQ1_S decode kernels, XMAD dp4a,
+ KV takes free VRAM before experts
+
+---
+ include/strata/kernels/dp4a.hpp  | 28 ++++++++++++++++++
+ src/kernels/cuda/dequant_bf16.cu |  2 +-
+ src/kernels/cuda/iq_kernels.cu   | 51 +++++++++++++++++++++++++++++---
+ src/kernels/cuda/native_mmvq.cu  |  8 ++---
+ src/poly/engine.cpp              | 10 +++++++
+ src/poly/kernels_inkling2.cu     | 19 ++++++------
+ 6 files changed, 100 insertions(+), 18 deletions(-)
+
+diff --git a/include/strata/kernels/dp4a.hpp b/include/strata/kernels/dp4a.hpp
+index b9895ac6..c63598e8 100644
+--- a/include/strata/kernels/dp4a.hpp
++++ b/include/strata/kernels/dp4a.hpp
+@@ -37,8 +37,36 @@ __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c
+         : "+r"(r) : "r"(a), "r"(b));
+     return r;
+ }
++// P100 port (STRATA_DP4A_XMAD, on by default in this build): the same signed dot as PRMT sign-extension to s16 pairs
++// plus four 16-bit multiply-adds (XMAD, full rate on GP100) - the same integers, so every caller's result is
++// bitwise unchanged.  -DSTRATA_DP4A_VMAD keeps the four-VMAD form above.
++__device__ __forceinline__ int strata_dp4a_xmad(const int a, const int b, const int c) {
++    unsigned ae, ao, be, bo;
++    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(ae) : "r"(a));
++    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(ao) : "r"(a));
++    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(be) : "r"(b));
++    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(bo) : "r"(b));
++    int r;
++    asm("{\n\t"
++        ".reg .s16 a0, a1, a2, a3, b0, b1, b2, b3;\n\t"
++        "mov.b32 {a0, a1}, %1;\n\t"
++        "mov.b32 {a2, a3}, %2;\n\t"
++        "mov.b32 {b0, b1}, %3;\n\t"
++        "mov.b32 {b2, b3}, %4;\n\t"
++        "mad.wide.s16 %0, a0, b0, %5;\n\t"
++        "mad.wide.s16 %0, a1, b1, %0;\n\t"
++        "mad.wide.s16 %0, a2, b2, %0;\n\t"
++        "mad.wide.s16 %0, a3, b3, %0;\n\t"
++        "}"
++        : "=r"(r) : "r"(ae), "r"(ao), "r"(be), "r"(bo), "r"(c));
++    return r;
++}
++#if defined(STRATA_DP4A_VMAD)
+ #define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+ #else
++#define STRATA_DP4A(a, b, c) strata_dp4a_xmad((a), (b), (c))
++#endif
++#else
+ #define STRATA_DP4A(a, b, c) __dp4a((a), (b), (c))
+ #endif
+ 
+diff --git a/src/kernels/cuda/dequant_bf16.cu b/src/kernels/cuda/dequant_bf16.cu
+index f0aaa925..ed13679d 100644
+--- a/src/kernels/cuda/dequant_bf16.cu
++++ b/src/kernels/cuda/dequant_bf16.cu
+@@ -417,7 +417,7 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
+ 
+ namespace {
+ // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
+-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
++bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29; }
+ }  // namespace
+ 
+ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 6872ca4b..bfde836d 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -274,6 +274,31 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
+     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+ }
+ 
++// IQ1_S (P100 port): llama.cpp's vec_dot_iq1_s_q8_1 as it is (ggml-cuda/vecdotq.cuh): the GSQ-RCO Inkling-2-Mini
++// IQ3_S file keeps layers 0-2's routed gate/up experts in IQ1_S, which had no GPU kernel here (they ran on the CPU).
++__device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
++                                                    const int& kbx, const int& iqs) {
++    const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
++    const int qs_packed = get_int_b2(bq1->qs, iqs);
++    const uint8_t* qs = (const uint8_t*) &qs_packed;
++    const int qh = bq1->qh[iqs];
++    int sumi = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const int grid = iq1s_grid_gpu[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
++        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
++        const int grid1 = (grid >> 4) & 0x0F0F0F0F;
++        const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
++        const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
++        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
++        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
++    }
++    const float d1q = __half2float(bq1->d) * (((qh >> 11) & 0x0E) + 1);
++    const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
++    const float2 ds = __half22float2(bq8_1[iqs].ds);
++    return d1q * (ds.x * sumi + ds.y * delta);
++}
++
+ __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                      const int& kbx, const int& iqs) {
+     const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
+@@ -622,6 +647,8 @@ template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
++template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;   // IQ1_S (P100 port)
++    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
+ template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
+@@ -644,9 +671,9 @@ template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0,
+ // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
+ // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
+ #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40)
++#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40)
+ #else
+-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
++#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40)
+ #endif
+ // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
+ #ifdef STRATA_Q6K_EXPERTS
+@@ -654,7 +681,7 @@ template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0,
+ #else
+ #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40)
+ #endif
+-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
++#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40)
+ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+ 
+@@ -2208,6 +2235,20 @@ __device__ void dq_iq3_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+     }
+ }
+ template<typename dst_t>
++__device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {   // llama.cpp's dequantize_iq1_s
++    const block_iq1_s* x = (const block_iq1_s*) vx;
++    const int64_t il = tid / 8, ib = tid % 8;
++    dst_t* y = yy + 32 * ib + 8 * il;
++    const float delta = x[ibs].qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
++    const float d = (float) x[ibs].d * (2 * ((x[ibs].qh[ib] >> 12) & 7) + 1);
++    uint32_t grid32[2];
++    const int8_t* q = (const int8_t*) grid32;
++    grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((x[ibs].qh[ib] >> 3 * il) & 7) << 8)];
++    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
++    grid32[0] &= 0x0f0f0f0f;
++    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
++}
++template<typename dst_t>
+ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+     const block_iq1_m* x = (const block_iq1_m*) vx;
+     const int64_t il = tid / 8, ib = tid % 8;
+@@ -2465,6 +2506,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
+         case 20: dq_iq4_nl(vx, ibs, y, tid); break;
+         case 21: dq_iq3_s(vx, ibs, y, tid); break;
+         case 22: dq_iq2_s(vx, ibs, y, tid); break;
++        case 19: dq_iq1_s(vx, ibs, y, tid); break;
+         case 29: dq_iq1_m(vx, ibs, y, tid); break;
+         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
+         case 11: dq_q3_k(vx, ibs, y, tid); break;
+@@ -2520,7 +2562,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
+ 
+ // the types dq_dispatch dequantizes
+ bool is_iq(int t) {
+-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
++    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
+ #ifdef STRATA_Q6K_EXPERTS
+            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40;
+ #else
+@@ -3452,6 +3494,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
+         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
+         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
++        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
+         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
+         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index b1d71efb..0a2aa246 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -3139,7 +3139,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
+     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 || ggml_type == 11 ||
+            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
+            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 || ggml_type == 40;
++           ggml_type == 19 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 39 || ggml_type == 40;
+ }
+ 
+ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+@@ -3159,7 +3159,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+     case 23: block_elems = 256; block_bytes = 136; break;
+     case 42: block_elems = 64; block_bytes = 18; break;
+     case 40: block_elems = 64; block_bytes = 36; break;
+-    case 16: case 17: case 18: case 21: case 22: case 29:
++    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
+         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
+     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+     }
+@@ -3188,7 +3188,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float*
+     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+-    case 16: case 17: case 18: case 21: case 22: case 29:
++    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
+         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+     }
+@@ -3204,7 +3204,7 @@ int slots_kind(int ggml_type) {
+ #else
+     switch (ggml_type) {
+     case 2: case 6: case 8: case 20: case 39: case 10: case 11: case 12: case 13: case 14: case 23: case 42: return 1;
+-    case 7: case 16: case 17: case 18: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
++    case 7: case 16: case 17: case 18: case 19: case 21: case 22: case 29: case 40: return 2;   // the ones native_mmvq() hands to iq_mmvq()
+     default: return 0;
+     }
+ #endif
+diff --git a/src/poly/engine.cpp b/src/poly/engine.cpp
+index 9bd56a5b..1b472fde 100644
+--- a/src/poly/engine.cpp
++++ b/src/poly/engine.cpp
+@@ -2159,6 +2159,9 @@ void Engine::fill_expert_cache() {
+         }
+     }
+ #endif
++    if (std::getenv("STRATA_DEBUG_CACHE"))
++        std::fprintf(stderr, "strata-poly debug: experts all %zu MiB, free %zu MiB, reserve %zu MiB, most %zu MiB, arena %zu MiB, "
++                             "vmm %d pool %d\n", all >> 20, free_b >> 20, reserve >> 20, most >> 20, arena >> 20, (int) vmm_, (int) pool_on_);
+     if (arena == 0) return;
+     if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
+         if (!arena_.base) vmm_reserve(arena_, most + 256);   // addresses only: grow_cache() maps more of them
+@@ -2177,6 +2180,10 @@ void Engine::fill_expert_cache() {
+             if (arena == 0) return;
+             exp_ = (uint8_t*) arena_.base;
+             budget_ = arena_.mapped + other_rows();
++            // P100 port: when the cache holds every expert, the VRAM left free beside it (less the reserve) goes to the
++            // attention rows first, as the pool's case does: before, the rows' first growth cut experts out while
++            // gigabytes were free (Inkling-2-Mini IQ3_S on a 16 GB card: 3072 filled, 2926 left after the prompt).
++            if (arena >= all && free_b > reserve + arena_.mapped) budget_ = free_b - reserve + other_rows();
+         }
+         for (const Kv& k : kv_) budget_ += k.mapped;
+     } else {
+@@ -2239,6 +2246,9 @@ void Engine::fill_expert_cache() {
+         }
+     }
+ #endif
++    if (std::getenv("STRATA_DEBUG_CACHE"))
++        std::fprintf(stderr, "strata-poly debug: filled %d experts, arena %zu MiB, mapped %zu MiB, taken %zu\n", cached_,
++                     arena >> 20, (size_t) arena_.mapped >> 20, taken.size());
+     if (full_bytes_ == 0) {
+         full_bytes_ = arena;
+         full_cached_ = cached_;
+diff --git a/src/poly/kernels_inkling2.cu b/src/poly/kernels_inkling2.cu
+index 949fa057..cae2b139 100644
+--- a/src/poly/kernels_inkling2.cu
++++ b/src/poly/kernels_inkling2.cu
+@@ -3,6 +3,7 @@
+ // Reference: mainline llama.cpp src/models/inkling2.cpp and src/models/inkling2-loop.cpp.
+ #include "strata/poly/kernels.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
++#include "strata/kernels/dp4a.hpp"
+ 
+ #include <cublas_v2.h>
+ #include <cuda_fp16.h>
+@@ -2840,7 +2841,7 @@ __global__ void __launch_bounds__(TOKENS / 16 * G * 32, 1) ink_flash_kernel(InkA
+     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+     // the block's tokens attend positions [lo, hi): from the first one's window to the last one
+     const long long hi = a.pos + min(t0 + TOKENS, a.rows);
+-    const long long lo = a.window > 0 ? max(0LL, a.pos + t0 - a.window + 1) : 0;
++    const long long lo = a.window > 0 ? max(0LL, (long long) (a.pos + t0 - a.window + 1)) : 0;
+     const __half* kc = reinterpret_cast<const __half*>(a.keys);
+     const __half* vc = reinterpret_cast<const __half*>(a.vals);
+     const auto fetch = [&](int buf, long long k0) {
+@@ -3535,10 +3536,10 @@ __device__ __forceinline__ float screen_acc(const uint4 (&w)[NW], const uint32_t
+             for (int c = 0; c < 2; ++c) {
+                 const uint32_t v = ww[2 * hh + c];
+                 const int4 x0 = *reinterpret_cast<const int4*>(&xi[g * 8 + c * 4]);
+-                P = __dp4a((int) (v & 0x03030303u), x0.x, P);
+-                P = __dp4a((int) ((v >> 2) & 0x03030303u), x0.y, P);
+-                P = __dp4a((int) ((v >> 4) & 0x03030303u), x0.z, P);
+-                P = __dp4a((int) ((v >> 6) & 0x03030303u), x0.w, P);
++                P = STRATA_DP4A((int) (v & 0x03030303u), x0.x, P);
++                P = STRATA_DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
++                P = STRATA_DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
++                P = STRATA_DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+             }
+             const float sg = __half2float(__ushort_as_half((unsigned short) (hh ? (s[j] >> 16) : (s[j] & 0xffff))));
+             acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+@@ -3554,7 +3555,7 @@ __device__ __forceinline__ void screen_x(const DsQ81* __restrict__ x, int nb, in
+         const int* q = reinterpret_cast<const int*>(x[tid].qs);
+         int sum = 0;
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i) sum = __dp4a(0x01010101, q[i], sum);
++        for (int i = 0; i < 8; ++i) sum = STRATA_DP4A(0x01010101, q[i], sum);
+         const float d8 = __low2float(x[tid].ds);
+         xdd[tid] = d8;
+         xs[tid] = d8 * (float) sum;
+@@ -3640,8 +3641,8 @@ __device__ __forceinline__ float q80_dot(const uint8_t* __restrict__ w, const Ds
+     for (int b = lane >> 2; b < nb; b += 8) {
+         const uint8_t* blk = w + (size_t) b * kQ8Block;
+         const int* xq = reinterpret_cast<const int*>(x[b].qs);
+-        int sumi = __dp4a(load_int_b2(blk + 2, k), xq[k], 0);
+-        sumi = __dp4a(load_int_b2(blk + 2, k + 1), xq[k + 1], sumi);
++        int sumi = STRATA_DP4A(load_int_b2(blk + 2, k), xq[k], 0);
++        sumi = STRATA_DP4A(load_int_b2(blk + 2, k + 1), xq[k + 1], sumi);
+         s += __half2float(*reinterpret_cast<const __half*>(blk)) * __low2float(x[b].ds) * (float) sumi;
+     }
+     return warp_sum(s);
+@@ -3666,7 +3667,7 @@ __device__ __forceinline__ float q6k_dot(const DsQ6KBlock* __restrict__ w, const
+             const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+             const int vi = __vsubss4(vil | vih, 0x20202020);
+-            sumf += d8 * (float) (__dp4a(vi, u, 0) * sc);
++            sumf += d8 * (float) (STRATA_DP4A(vi, u, 0) * sc);
+         }
+         s += __half2float(bk->d) * sumf;
+     }
+-- 
+2.43.0
+

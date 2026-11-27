@@ -1,0 +1,109 @@
+From 6208b98a264a0ba5980919fcd4791d65580f4ce5 Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Thu, 26 Nov 2026 19:10:06 +0200
+Subject: [PATCH 4/6] P100: tunable slots/dense lanes
+
+---
+ src/kernels/cuda/kq_dense_sm60.cuh |  8 +++++-
+ src/kernels/cuda/slots_sm60.cuh    | 39 +++++++++++++++++++++---------
+ 2 files changed, 34 insertions(+), 13 deletions(-)
+
+diff --git a/src/kernels/cuda/kq_dense_sm60.cuh b/src/kernels/cuda/kq_dense_sm60.cuh
+index 7a7b4658..544e2ff3 100644
+--- a/src/kernels/cuda/kq_dense_sm60.cuh
++++ b/src/kernels/cuda/kq_dense_sm60.cuh
+@@ -513,7 +513,12 @@ __global__ void kernel_blk32_xmad(const uint8_t* __restrict__ wq, const Q81Block
+ }
+ 
+ inline int lanes_for(int n_in, int n_out) {
+-    if (n_out <= 1024) return 32;
++    // P100 port (Inkling-2-Mini's 2304-wide rows, 9 super-blocks = 36 units: 8 lanes split them 5/4):
++    // STRATA_KQ_TPR_BIG / STRATA_KQ_TPR_SMALL override the lanes a row for n_out > 1024 / <= 1024 (4, 8, 16, 32).
++    static const int big = [] { const char* v = std::getenv("STRATA_KQ_TPR_BIG"); return v ? std::atoi(v) : 0; }();
++    static const int small = [] { const char* v = std::getenv("STRATA_KQ_TPR_SMALL"); return v ? std::atoi(v) : 0; }();
++    if (n_out <= 1024) return small ? small : 32;
++    if (big) return big;
+     return n_in >= 4096 ? 16 : 8;
+ }
+ 
+@@ -527,6 +532,7 @@ inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in,
+     const int grid = groups < 448 ? groups : 448;
+     if (tpr == 32) kernel_xmad_v6<FMT, NCOLS, 32><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
+     else if (tpr == 16) kernel_xmad_v6<FMT, NCOLS, 16><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
++    else if (tpr == 4) kernel_xmad_v6<FMT, NCOLS, 4><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
+     else kernel_xmad_v6<FMT, NCOLS, 8><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
+     return true;
+ }
+diff --git a/src/kernels/cuda/slots_sm60.cuh b/src/kernels/cuda/slots_sm60.cuh
+index eded11e8..5a4d6fa1 100644
+--- a/src/kernels/cuda/slots_sm60.cuh
++++ b/src/kernels/cuda/slots_sm60.cuh
+@@ -19,9 +19,8 @@
+ namespace slots60 {
+ 
+ constexpr int THREADS = 256;
+-constexpr int TPR = 8;                      // lanes a row
+-constexpr int RPP = THREADS / TPR;          // rows a pass
+-constexpr int PASSES = 2;                   // rows a block = RPP * PASSES
++// lanes a row (TPR) and passes a block (rows a block = THREADS / TPR * PASSES) are template parameters:
++// STRATA_SLOTS_TPR / STRATA_SLOTS_PASSES (gate-up) and STRATA_SLOTS_DTPR / STRATA_SLOTS_DPASSES (IQ4_NL down)
+ constexpr int XSTRIDE = 80;                 // a staged 32-value block: 8 x uint2 (64 B) + 16 B pad, conflict-free
+ constexpr int MAX_NB32 = 96;                // n_in up to 3072
+ 
+@@ -185,8 +184,9 @@ __device__ __forceinline__ float sub(const uint8_t* __restrict__ B, int ib, cons
+     }
+ }
+ 
+-template<int TY>
++template<int TY, int TPR, int PASSES>
+ __global__ void __launch_bounds__(THREADS) kernel(MmvqIds ids, size_t row_bytes, int n_in, int n_out) {
++    constexpr int RPP = THREADS / TPR;
+     constexpr int GW = F<TY>::gw > 0 ? F<TY>::gw : 1;
+     constexpr int NM = F<TY>::nmask > 0 ? F<TY>::nmask : 1;
+     __shared__ uint32_t sg[GW];
+@@ -267,19 +267,34 @@ inline bool on() {
+ 
+ inline bool takes(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22; }
+ 
++inline int env_or(const char* n, int d) { const char* v = std::getenv(n); return v ? std::atoi(v) : d; }
++
++template<int TY, int TPR, int PASSES>
++inline void go(const MmvqIds& ids, size_t rb, int count, int n_in, int n_out, cudaStream_t s) {
++    constexpr int R = THREADS / TPR * PASSES;
++    kernel<TY, TPR, PASSES><<<dim3((unsigned) ((n_out + R - 1) / R), (unsigned) count), THREADS, 0, s>>>(ids, rb, n_in, n_out);
++}
++template<int TY>
++inline void go_cfg(int tpr, int passes, const MmvqIds& ids, size_t rb, int count, int n_in, int n_out, cudaStream_t s) {
++    if (tpr == 4) { if (passes == 1) go<TY, 4, 1>(ids, rb, count, n_in, n_out, s); else go<TY, 4, 2>(ids, rb, count, n_in, n_out, s); }
++    else if (tpr == 16) { if (passes == 1) go<TY, 16, 1>(ids, rb, count, n_in, n_out, s); else go<TY, 16, 2>(ids, rb, count, n_in, n_out, s); }
++    else { if (passes == 1) go<TY, 8, 1>(ids, rb, count, n_in, n_out, s); else go<TY, 8, 2>(ids, rb, count, n_in, n_out, s); }
++}
++
+ inline bool launch(int t, const MmvqIds& ids, int count, int n_in, int n_out, cudaStream_t s) {
+     if (!on() || !takes(t) || n_in % 32 != 0 || n_in / 32 > MAX_NB32 || count < 1) return false;
+     if (t != 20 && n_in % 256 != 0) return false;
++    static const int gt = env_or("STRATA_SLOTS_TPR", 8), gp = env_or("STRATA_SLOTS_PASSES", 2);
++    static const int dt = env_or("STRATA_SLOTS_DTPR", 8), dp = env_or("STRATA_SLOTS_DPASSES", 2);
+     const size_t rb = iq_row_bytes(t, n_in);
+-    const dim3 g((unsigned) ((n_out + RPP * PASSES - 1) / (RPP * PASSES)), (unsigned) count);
+     switch (t) {
+-    case 16: kernel<16><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    case 17: kernel<17><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    case 18: kernel<18><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    case 19: kernel<19><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    case 20: kernel<20><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    case 21: kernel<21><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
+-    default: kernel<22><<<g, THREADS, 0, s>>>(ids, rb, n_in, n_out); break;
++    case 16: go_cfg<16>(gt, gp, ids, rb, count, n_in, n_out, s); break;
++    case 17: go_cfg<17>(gt, gp, ids, rb, count, n_in, n_out, s); break;
++    case 18: go_cfg<18>(gt, gp, ids, rb, count, n_in, n_out, s); break;
++    case 19: go_cfg<19>(gt, gp, ids, rb, count, n_in, n_out, s); break;
++    case 20: go_cfg<20>(dt, dp, ids, rb, count, n_in, n_out, s); break;
++    case 21: go_cfg<21>(gt, gp, ids, rb, count, n_in, n_out, s); break;
++    default: go_cfg<22>(gt, gp, ids, rb, count, n_in, n_out, s); break;
+     }
+     return true;
+ }
+-- 
+2.43.0
+

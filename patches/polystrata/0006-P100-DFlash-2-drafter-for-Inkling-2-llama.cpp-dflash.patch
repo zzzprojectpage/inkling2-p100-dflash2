@@ -1,0 +1,735 @@
+From dbc53070b2abb49b1d2bd87c1f352cfa4e95eead Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Fri, 27 Nov 2026 13:11:11 +0200
+Subject: [PATCH 6/6] P100: DFlash 2 drafter for Inkling 2 (llama.cpp dflash
+ GGUF with selector): context update, block with 2-tap conv, top-16 + selector
+ lattice + greedy walk; GQA-4 drafter attention;
+ STRATA_INK_DF2_FULL/SPLIT/Q4/TIME
+
+---
+ include/strata/poly/kernels.hpp |  10 +
+ src/poly/inkling2.cpp           | 376 +++++++++++++++++++++++++++++++-
+ src/poly/inkling2.hpp           |  24 ++
+ src/poly/kernels_inkling2.cu    | 195 +++++++++++++++++
+ 4 files changed, 604 insertions(+), 1 deletion(-)
+
+diff --git a/include/strata/poly/kernels.hpp b/include/strata/poly/kernels.hpp
+index 16f9a646..3f0ca9d7 100644
+--- a/include/strata/poly/kernels.hpp
++++ b/include/strata/poly/kernels.hpp
+@@ -665,6 +665,16 @@ void inkling_dspark_pack_q8_0_block(const float* cols32, uint8_t* dst_q8, int n_
+                                     void* stream);
+ void inkling_dspark_pack_q4_0_block(const float* cols32, uint8_t* dst_q4, int n_vocab, int block_idx, int n_blocks,
+                                     void* stream);
++/// P100 port, DFlash 2 drafter: the 2-tap dynamic convolution of llama.cpp's build_dflash2_conv on `rows` rows of one
++/// block (side 0 before a projection, 1 after), the top-16 (values and ids) of `rows` rows of logits, and the
++/// selector lattice ([rows][16][16]: predecessor, candidate) with the soft cap after the correction.
++void inkling_df2_conv(const float* x, const float* dyn, const float* base, int side, float* y, int n_embd, int rows,
++                      int group, void* stream);
++size_t inkling_df2_topk_scratch(int64_t n_vocab, int rows);
++void inkling_df2_topk(const float* logits, int64_t n_vocab, int64_t stride, int rows, float* vals, int32_t* ids,
++                      void* scratch, void* stream);
++void inkling_df2_lattice(const int32_t* ids, const float* unary, const float* gate, const void* prev_cb, const void* next_cb,
++                         int32_t anchor, int rows, int rank, float cap, float* lat, void* stream);
+ void inkling_dspark_split_qkv(const float* qkv, float* qraw, float* kraw, float* v, int q_dim, int kv_dim, int rows,
+                               void* stream);
+ void inkling_dspark_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
+diff --git a/src/poly/inkling2.cpp b/src/poly/inkling2.cpp
+index 455e80e3..db1e0cb4 100644
+--- a/src/poly/inkling2.cpp
++++ b/src/poly/inkling2.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <cfloat>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+@@ -197,6 +198,72 @@ void Inkling2::load_geometry() {
+     if (other) {
+         if (split_) throw std::runtime_error("Inkling2 DSpark does not support --layer-split");
+         const MetaValue* darch = other->get("general.architecture");
++        if (darch && darch->s == "dflash") {   // P100 port: DFlash 2 (llama.cpp's "dflash" GGUF with a selector)
++            auto g_u = [&](const char* key) -> int64_t {
++                const MetaValue* v = other->get(std::string("dflash.") + key);
++                need(v != nullptr, key);
++                return (int64_t) v->u;
++            };
++            auto g_f = [&](const char* key) -> float {
++                const MetaValue* v = other->get(std::string("dflash.") + key);
++                need(v != nullptr, key);
++                return (float) v->num();
++            };
++            need(other->get("dflash.selector_rank") != nullptr, "the dflash draft has no candidate selector (DFlash 2 only)");
++            dspark_layers_ = (int) g_u("block_count");
++            need((int) g_u("embedding_length") == n_embd_, "dflash embedding_length mismatch");
++            dspark_ff_ = (int) g_u("feed_forward_length");
++            dspark_heads_ = (int) g_u("attention.head_count");
++            dspark_kv_ = (int) g_u("attention.head_count_kv");
++            dspark_head_dim_ = (int) g_u("attention.key_length");
++            need(dspark_kv_ > 0 && dspark_heads_ % dspark_kv_ == 0 && dspark_head_dim_ == 128 && dspark_ff_ % 32 == 0 &&
++                     dspark_layers_ > 0 && dspark_layers_ <= 16,
++                 "unsupported DFlash 2 attention/ffn dimensions");
++            dspark_window_ = (int) g_u("attention.sliding_window");   // llama.cpp's n_swa: keys q - window + 1 .. q
++            dspark_eps_ = g_f("attention.layer_norm_rms_epsilon");
++            dspark_rope_theta_ = g_f("rope.freq_base");
++            dspark_block_ = (int) g_u("block_size");
++            dspark_rank_ = (int) g_u("selector_rank");
++            df2_topk_ = (int) g_u("selector_top_k");
++            need(g_u("conv_kernel_size") == 2, "DFlash 2: conv_kernel_size must be 2");
++            df2_group_ = (int) g_u("conv_group_size");
++            need(dspark_window_ > 0 && dspark_block_ == 8 && dspark_rank_ == 256 && df2_topk_ == 16 && df2_group_ > 0 &&
++                     n_embd_ % df2_group_ == 0,
++                 "unsupported DFlash 2 block/selector geometry");
++            df2_dyn_n_ = 4 * (n_embd_ / df2_group_);
++            const MetaValue* capv = other->get("dflash.final_logit_softcapping");
++            df2_cap_ = capv ? (float) capv->num() : 0.0f;
++            const char* cm = std::getenv("STRATA_INK_DF2_CAP");   // "none": no cap on the selector scores
++            df2_cap_after_ = !(cm && std::string(cm) == "none");
++            const MetaValue* taps = other->get("dflash.target_layers");
++            need(taps != nullptr && taps->type == MetaType::ARRAY && taps->items.size() == 4, "dflash.target_layers must have 4 entries");
++            for (int i = 0; i < 3; ++i) {
++                dspark_taps_[i] = (int) taps->items[(size_t) i].u;
++                need(dspark_taps_[i] >= 0 && dspark_taps_[i] < exec_steps() && (i == 0 || dspark_taps_[i] > dspark_taps_[i - 1]),
++                     "bad dflash.target_layers");
++            }
++            need((int) taps->items[3].u == exec_steps(), "the last dflash target layer must be the final norm (exec_steps)");
++            const MetaValue* mk = other->get("tokenizer.ggml.mask_token_id");
++            need(mk != nullptr && (int) mk->u > 0 && (int) mk->u < n_vocab_, "DFlash 2 needs tokenizer.ggml.mask_token_id");
++            df2_mask_tok_ = (int) mk->u;
++            dspark_w1_vocab_ = n_vocab_;
++            dspark_l_.assign((size_t) dspark_layers_, DsparkLayer{});
++            for (DsparkLayer& dl : dspark_l_) dl.local = true;
++            dspark_ring_ = dspark_window_ + dspark_block_;
++            dspark_theta_scale_ = std::pow(dspark_rope_theta_, -2.0f / (float) dspark_head_dim_);
++            dflash2_ = true;
++            dspark_ = true;
++            draft_ = true;
++            block_layer_ = false;
++            dg_ = std::move(other);
++            block_ = dg_.get();
++            std::fprintf(stderr,
++                         "strata-poly: Inkling2 DFlash 2 drafter loaded (%d layers, %d heads, block=%d, window=%d, "
++                         "selector rank %d top-%d, taps=[%d,%d,%d,%d], mask %d, cap %.0f %s)\n",
++                         dspark_layers_, dspark_heads_, dspark_block_, dspark_window_, dspark_rank_, df2_topk_,
++                         dspark_taps_[0], dspark_taps_[1], dspark_taps_[2], exec_steps(), df2_mask_tok_, df2_cap_,
++                         df2_cap_after_ ? "after correction" : "off");
++        } else {
+         if (!darch || darch->s != "inkling2_dspark")
+             throw std::runtime_error(opt_.draft_model + " is not an inkling2_dspark draft GGUF");
+         auto d_u = [&](const char* key) -> int64_t {
+@@ -257,6 +324,7 @@ void Inkling2::load_geometry() {
+                      "strata-poly: Inkling2 DSpark MTP loaded (block=%d, rank=%d, window=%d, taps=[%d,%d,%d,%d])\n",
+                      dspark_block_, dspark_rank_, dspark_window_, dspark_taps_[0], dspark_taps_[1], dspark_taps_[2],
+                      exec_steps());
++        }
+     }
+     zha_load();
+     if (zha_on_ && dspark_) {
+@@ -783,6 +851,21 @@ void Inkling2::assign_scratch() {
+             d_blk_xq_ = (void*) fbuf((blk * kernels::native_q8_1_bytes(n_embd_) + 3) / 4);
+             d_blk_q8ff_ = (void*) fbuf((blk * kernels::native_q8_1_bytes(dspark_ff_) + 3) / 4);
+             d_block_picks_ = (Likeliest*) fbuf(2 * blk);
++            if (dflash2_) {
++                const size_t K = (size_t) df2_topk_;
++                df2_xc_ = fbuf(blk * n_embd_);
++                df2_dyn_ = fbuf(blk * (size_t) df2_dyn_n_);
++                df2_q_ = fbuf(blk * q_dim);
++                df2_att_ = fbuf(blk * q_dim);
++                df2_o_ = fbuf(blk * n_embd_);
++                df2_fin_ = fbuf(blk * n_embd_);
++                df2_logits_ = fbuf((blk - 1) * (size_t) dv);
++                df2_gate_ = fbuf((blk - 1) * (size_t) dspark_rank_);
++                df2_topv_ = fbuf((blk - 1) * K);
++                df2_topi_ = (int32_t*) fbuf((blk - 1) * K);
++                df2_lat_ = fbuf((blk - 1) * K * K);
++                df2_topk_scr_ = (void*) fbuf((inkling_df2_topk_scratch(dv, (int) blk - 1) + 3) / 4);
++            }
+         }
+     }
+ }
+@@ -1060,7 +1143,7 @@ void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
+     const size_t f_bytes = (size_t) n_embd_ * sizeof(float);
+     ck(cudaMemcpyAsync(d_f_rnn_, src, f_bytes, cudaMemcpyHostToDevice, cs(st_)), "load dspark f_rnn");
+     src += f_bytes;
+-    lin(dspark_rnn_f_, d_f_rnn_, d_rnn_f_gates_, 1);
++    if (!dflash2_) lin(dspark_rnn_f_, d_f_rnn_, d_rnn_f_gates_, 1);
+     const size_t kv_row = (size_t) dspark_kv_ * dspark_head_dim_ * sizeof(uint16_t);
+     const size_t keep_d = (size_t) dspark_window_;
+     const int64_t lo = std::max<int64_t>(0, pos - dspark_window_);
+@@ -1661,6 +1744,10 @@ void Inkling2::moe_shared(const Layer&, int, int n) {
+ 
+ void Inkling2::load_drafter() {
+     if (!dspark_) return;
++    if (dflash2_) {
++        load_drafter_df2();
++        return;
++    }
+     auto dtensor = [&](const std::string& name) -> const TensorInfo* {
+         const TensorInfo* t = dg_->find(name);
+         if (!t) throw std::runtime_error(opt_.draft_model + ": missing DSpark tensor " + name);
+@@ -1870,6 +1957,22 @@ void Inkling2::load_drafter() {
+ 
+ void Inkling2::init_drafter() {
+     if (!dspark_) return;
++    if (dflash2_) {   // the mask rows (the mask token's normalized embedding) and the host side of the head
++        std::vector<float> m((size_t) n_embd_);
++        embed(df2_mask_tok_, m.data());
++        norm_text_embed(m.data());
++        df2_mask_rows_ = (float*) dmalloc((size_t) (dspark_block_ - 1) * n_embd_ * sizeof(float), "df2 mask rows");
++        for (int r = 0; r < dspark_block_ - 1; ++r)
++            ck(cudaMemcpy(df2_mask_rows_ + (size_t) r * n_embd_, m.data(), (size_t) n_embd_ * sizeof(float),
++                          cudaMemcpyHostToDevice),
++               "df2 mask rows");
++        ck(cudaHostAlloc((void**) &h_df2_lat_, (size_t) (dspark_block_ - 1) * df2_topk_ * df2_topk_ * sizeof(float), 0),
++           "df2 lattice host");
++        ck(cudaHostAlloc((void**) &h_df2_ids_, (size_t) (dspark_block_ - 1) * df2_topk_ * sizeof(int32_t), 0),
++           "df2 ids host");
++        h_dspark_anchor_.resize((size_t) n_embd_);
++        return;
++    }
+     float* tmp_in = (float*) dmalloc((size_t) 32 * n_embd_ * sizeof(float), "dspark fold in");
+     float* tmp_out = (float*) dmalloc((size_t) 32 * n_vocab_ * sizeof(float), "dspark fold out");
+ 
+@@ -1921,6 +2024,10 @@ void Inkling2::reset_drafter() {
+ 
+ void Inkling2::draft_commit(int64_t pos, int n) {
+     if (!dspark_ || n <= 0) return;
++    if (dflash2_) {
++        df2_commit(pos, n);
++        return;
++    }
+     if (zha_on_ && !in_read_ && win_ > 0) {
+         const int64_t committed = pos + n;
+         for (ZSlot& z : zs_) {
+@@ -1989,6 +2096,10 @@ void Inkling2::draft_commit(int64_t pos, int n) {
+ }
+ 
+ void Inkling2::draft_block(int32_t token) {
++    if (dflash2_) {
++        df2_block(token);
++        return;
++    }
+     if (!dspark_ || pos_ <= 0 || pos_ + dspark_block_ > opt_.max_context) {
+         block_n_ = 0;
+         return;
+@@ -2169,6 +2280,269 @@ void Inkling2::draft_block(int32_t token) {
+     block_n_ = n_steps;
+ }
+ 
++// ---- P100 port: the DFlash 2 drafter --------------------------------------------------------------------------------
++// incoai/Inkling-2-Mini-DFlash2 (Apache-2.0) as llama.cpp converts it (tools/fix_dflash2_vocab.py: the real vocabulary
++// and Inkling's embedding norm), computed as llama.cpp's src/models/dflash.cpp + dflash2.cpp do with the selector's soft
++// cap after the correction (the checkpoint's selector_softcap_mode).  Matrices as they are in the file (Q8_0).
++
++void Inkling2::load_drafter_df2() {
++    auto dtensor = [&](const std::string& name) -> const TensorInfo* {
++        const TensorInfo* t = dg_->find(name);
++        if (!t) throw std::runtime_error(opt_.draft_model + ": missing DFlash 2 tensor " + name);
++        return t;
++    };
++    auto dvec = [&](const std::string& name, int64_t a, int64_t b = 1) { return upload(dtensor(name), name, a, b, kF32); };
++    auto dmat = [&](const std::string& name, int64_t a, int64_t b) { return upload(dtensor(name), name, a, b, kAnyMat); };
++    auto reserve_dense = [&](size_t bytes, uint32_t type, int n_in, int n_out) -> Dev {
++        const size_t aligned = pad(bytes);
++        const Dev d{dense_ ? dense_ + dense_at_ : nullptr, type, n_in, n_out, 1.f};
++        dense_at_ += aligned + kTail;
++        if (dense_ && dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for DFlash 2 weights");
++        return d;
++    };
++    // matrices of one type and input width back to back, as they are: one launch for all of them (views for each)
++    // STRATA_INK_DF2_Q4=ffn | all: the feed-forward (and attention) matrices quantized again to Q4_0 at load, half the
++    // bytes a round (official Strata's DFlash 2 file keeps attention 8-bit and the feed-forward 4-bit); default: as in the file
++    const char* q4e = std::getenv("STRATA_INK_DF2_Q4");
++    const bool q4_ffn = q4e && (std::string(q4e) == "ffn" || std::string(q4e) == "all");
++    const bool q4_att = q4e && std::string(q4e) == "all";
++    bool requant = false;
++    auto cat = [&](std::initializer_list<std::pair<std::string, int64_t>> parts, int64_t n_in, Dev& fused,
++                   std::initializer_list<Dev*> views) {
++        const uint32_t type = dtensor(parts.begin()->first)->type;
++        int64_t total = 0;
++        for (const auto& kv : parts) {
++            const TensorInfo* t = dtensor(kv.first);
++            const uint64_t rest = t->elements() / std::max<uint64_t>(t->shape[0], 1);
++            if (t->type != type || (int64_t) t->shape[0] != n_in || (int64_t) rest != kv.second)
++                throw std::runtime_error(t->name + ": unexpected shape or type for a fused DFlash 2 matrix");
++            total += kv.second;
++        }
++        if (!kernels::native_mmvq_supported((int) type)) throw std::runtime_error("DFlash 2: unsupported matrix type");
++        const bool q4 = requant;   // Q4_0 again (as DSpark's loader does for its matrices)
++        const uint32_t out_type = q4 ? (uint32_t) GGML_TYPE_Q4_0 : type;
++        const size_t row = ggml_row_size((ggml_type) out_type, n_in);
++        fused = reserve_dense(row * (size_t) total, out_type, (int) n_in, (int) total);
++        size_t off = 0;
++        auto v_it = views.begin();
++        for (const auto& kv : parts) {
++            const TensorInfo* t = dtensor(kv.first);
++            **v_it = Dev{dense_ ? (uint8_t*) fused.p + off * row : nullptr, out_type, (int) n_in, (int) kv.second, 1.f};
++            if (dense_) {
++                uploaded_.emplace_back(dg_->data(*t), dg_->payload(*t));
++                if (q4) {
++                    std::vector<float> f((size_t) n_in * (size_t) kv.second);
++                    ggml_get_type_traits((ggml_type) type)->to_float(dg_->data(*t), f.data(), (int64_t) f.size());
++                    std::vector<uint8_t> q(row * (size_t) kv.second);
++                    ggml_quantize_chunk(GGML_TYPE_Q4_0, f.data(), q.data(), 0, kv.second, n_in, nullptr);
++                    h2d((*v_it)->p, q.data(), q.size());
++                } else {
++                    h2d((*v_it)->p, dg_->data(*t), dg_->payload(*t));
++                }
++            }
++            off += (size_t) kv.second;
++            ++v_it;
++        }
++    };
++    const int64_t E = n_embd_, hd = dspark_head_dim_, q_dim = (int64_t) dspark_heads_ * hd, kvw = (int64_t) dspark_kv_ * hd;
++    df2_fc_ = dmat("fc.weight", 4 * E, E);
++    df2_hidden_norm_ = dvec("enc.output_norm.weight", E);
++    df2_out_norm_ = dvec("output_norm.weight", E);
++    df2_sel_hidden_ = dmat("selector_hidden.weight", E, dspark_rank_);
++    {
++        const TensorInfo* sp = dtensor("selector_predecessor.weight");
++        const int64_t rows = (int64_t) (sp->elements() / std::max<uint64_t>(sp->shape[0], 1));
++        if (sp->type != GGML_TYPE_Q8_0 || rows < draft_rows())
++            throw std::runtime_error("DFlash 2: the selector codebooks must be Q8_0 with a row for every drafted token");
++        df2_sel_prev_ = dmat("selector_predecessor.weight", dspark_rank_, rows);
++        df2_sel_next_ = dmat("selector_successor.weight", dspark_rank_, rows);
++    }
++    df2_l_.assign((size_t) dspark_layers_, Df2Layer{});
++    for (int i = 0; i < dspark_layers_; ++i) {
++        Df2Layer& L = df2_l_[(size_t) i];
++        const std::string p = "blk." + std::to_string(i) + ".";
++        L.attn_norm = dvec(p + "attn_norm.weight", E);
++        L.ffn_norm = dvec(p + "ffn_norm.weight", E);
++        L.q_norm = dvec(p + "attn_q_norm.weight", hd);
++        L.k_norm = dvec(p + "attn_k_norm.weight", hd);
++        L.attn_conv_base = dvec(p + "attn_conv_base", E, 4);
++        L.ffn_conv_base = dvec(p + "ffn_conv_base", E, 4);
++        L.attn_conv_proj = dmat(p + "attn_conv_proj.weight", E, df2_dyn_n_);
++        L.ffn_conv_proj = dmat(p + "ffn_conv_proj.weight", E, df2_dyn_n_);
++        requant = q4_att;
++        cat({{p + "attn_q.weight", q_dim}, {p + "attn_k.weight", kvw}, {p + "attn_v.weight", kvw}}, E, L.qkv,
++            {&L.q_proj, &L.k_proj, &L.v_proj});
++        L.o_proj = upload(dtensor(p + "attn_output.weight"), p + "attn_output.weight", q_dim, E, q4_att ? kGuessMat : kAnyMat);
++        requant = q4_ffn;
++        cat({{p + "ffn_gate.weight", dspark_ff_}, {p + "ffn_up.weight", dspark_ff_}}, E, L.gate_up,
++            {&L.gate_proj, &L.up_proj});
++        L.down_proj = upload(dtensor(p + "ffn_down.weight"), p + "ffn_down.weight", dspark_ff_, E, q4_ffn ? kGuessMat : kAnyMat);
++        requant = false;
++    }
++}
++
++// Committed rows pos .. pos + n - 1: their taps [5 | 23 | 41 | the final norm's output] -> fc -> hidden_norm, then every
++// layer's K (k_norm, rope) and V into its ring (llama.cpp's build_inject).
++void Inkling2::df2_commit(int64_t pos, int n) {
++    cover(pos + n);
++    const size_t E = (size_t) n_embd_;
++    const int kvw = dspark_kv_ * dspark_head_dim_;
++    ck(cudaMemcpy2DAsync(msg_, 4 * E * sizeof(float), d_taps_, 3 * E * sizeof(float), 3 * E * sizeof(float), (size_t) n,
++                         cudaMemcpyDeviceToDevice, cs(st_)),
++       "df2 taps");
++    ck(cudaMemcpy2DAsync(msg_ + 3 * E, 4 * E * sizeof(float), hn_ + E, E * sizeof(float), E * sizeof(float), (size_t) n,
++                         cudaMemcpyDeviceToDevice, cs(st_)),
++       "df2 taps");
++    lin(df2_fc_, msg_, cur_, n);
++    rms_norm(cur_, fp(df2_hidden_norm_), inputs_buf_, n_embd_, n, dspark_eps_, st_);
++    const void* xq = nullptr;
++    if (n < kStageRows) {
++        kernels::native_quantize_q8_1(inputs_buf_, xq_, n_embd_ * n, 1, st_);
++        xq = xq_;
++    }
++    auto ring = [&](const float* x, uint16_t* cache) {
++        for (int done = 0; done < n;) {
++            const int64_t at = (pos + done) % dspark_ring_;
++            const int m = (int) std::min<int64_t>(n - done, dspark_ring_ - at);
++            store_f16(x + (size_t) done * kvw, cache, kvw, at, m, st_);
++            done += m;
++        }
++    };
++    for (int l = 0; l < dspark_layers_; ++l) {
++        Df2Layer& L = df2_l_[(size_t) l];
++        DsparkLayer& dl = dspark_l_[(size_t) l];
++        lin(L.k_proj, inputs_buf_, kraw_, n, xq);
++        head_norm_rope(kraw_, dspark_head_dim_, fp(L.k_norm), k_, dspark_head_dim_, dspark_kv_, dspark_head_dim_,
++                       dspark_theta_scale_, pos, n, dspark_eps_, st_);
++        ring(k_, dl.dk);
++        lin(L.v_proj, inputs_buf_, v_, n, xq);
++        ring(v_, dl.dv);
++    }
++}
++
++// The block for `token` (the last committed one, at pos_): it and mask tokens through the 5 layers, seeing each other
++// and the ring; then the head's top-16 on rows 1.., the selector lattice, and the greedy walk (llama.cpp's
++// common_speculative_impl_draft_dflash2).  STRATA_INK_DF2_FULL=1 runs all 8 rows; by default the block is as long as
++// the window (as llama.cpp's --spec-draft-n-max makes it).
++void Inkling2::df2_block(int32_t token) {
++    // STRATA_INK_DF2_TIME=1: the block's wall time (GPU synchronized before and after), averaged every 200 blocks
++    static const bool timing = [] { const char* v = std::getenv("STRATA_INK_DF2_TIME"); return v && v[0] == '1'; }();
++    static double t_sum = 0, t_head = 0;
++    static int t_n = 0;
++    std::chrono::steady_clock::time_point t0, t1;
++    if (timing) {
++        ck(cudaStreamSynchronize(cs(st_)), "df2 time");
++        t0 = std::chrono::steady_clock::now();
++    }
++    struct Report {
++        bool on; std::chrono::steady_clock::time_point* a; std::chrono::steady_clock::time_point* h;
++        ~Report() {
++            if (!on) return;
++            const auto now = std::chrono::steady_clock::now();
++            t_sum += std::chrono::duration<double, std::milli>(now - *a).count();
++            t_head += std::chrono::duration<double, std::milli>(now - *h).count();
++            if (++t_n % 200 == 0)
++                std::fprintf(stderr, "strata-poly: DFlash 2 block %.2f ms (head + selector %.2f ms), %d blocks\n",
++                             t_sum / t_n, t_head / t_n, t_n);
++        }
++    } report{timing, &t0, &t1};
++    t1 = t0;
++    const int B = dspark_block_;
++    static const bool full = [] { const char* v = std::getenv("STRATA_INK_DF2_FULL"); return v && v[0] == '1'; }();
++    const int R = full ? B : std::min(B, std::max(2, opt_.window));
++    block_n_ = 0;
++    if (pos_ <= 0 || pos_ + R > opt_.max_context) return;
++    cover(pos_ + R);
++    const size_t E = (size_t) n_embd_;
++    const int hd = dspark_head_dim_, q_dim = dspark_heads_ * hd, kvw = dspark_kv_ * hd;
++    embed(token, h_dspark_anchor_.data());
++    norm_text_embed(h_dspark_anchor_.data());
++    ck(cudaMemcpyAsync(d_blk_x_, h_dspark_anchor_.data(), E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "df2 anchor");
++    ck(cudaMemcpyAsync(d_blk_x_ + E, df2_mask_rows_, (size_t) (R - 1) * E * sizeof(float), cudaMemcpyDeviceToDevice,
++                       cs(st_)),
++       "df2 masks");
++    auto ring = [&](const float* x, uint16_t* cache) {
++        for (int done = 0; done < R;) {
++            const int64_t at = (pos_ + done) % dspark_ring_;
++            const int m = (int) std::min<int64_t>(R - done, dspark_ring_ - at);
++            store_f16(x + (size_t) done * kvw, cache, kvw, at, m, st_);
++            done += m;
++        }
++    };
++    const float scale = 1.0f / std::sqrt((float) hd);
++    static const int split = [] { const char* v = std::getenv("STRATA_INK_DF2_SPLIT"); return v ? std::atoi(v) : 0; }();
++    auto blin = [&](const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, size_t xq_row = 0) {
++        if (split <= 0 || n <= split) return lin(w, x, y, n, xq);
++        for (int r0 = 0; r0 < n; r0 += split) {
++            const int m = std::min(split, n - r0);
++            lin(w, x + (size_t) r0 * w.n_in, y + (size_t) r0 * w.n_out, m,
++                xq ? (const void*) ((const uint8_t*) xq + (size_t) r0 * xq_row) : nullptr);
++        }
++    };
++    for (int l = 0; l < dspark_layers_; ++l) {
++        Df2Layer& L = df2_l_[(size_t) l];
++        DsparkLayer& dl = dspark_l_[(size_t) l];
++        rms_norm(d_blk_x_, fp(L.attn_norm), d_blk_xn_, n_embd_, R, dspark_eps_, st_);
++        blin(L.attn_conv_proj, d_blk_xn_, df2_dyn_, R);
++        inkling_df2_conv(d_blk_xn_, df2_dyn_, fp(L.attn_conv_base), 0, df2_xc_, n_embd_, R, df2_group_, st_);
++        blin(L.qkv, df2_xc_, d_blk_qkv_, R);
++        inkling_dspark_split_qkv(d_blk_qkv_, d_blk_qraw_, d_blk_kraw_, v_, q_dim, kvw, R, st_);
++        head_norm_rope(d_blk_qraw_, hd, fp(L.q_norm), df2_q_, hd, dspark_heads_, hd, dspark_theta_scale_, pos_, R,
++                       dspark_eps_, st_);
++        head_norm_rope(d_blk_kraw_, hd, fp(L.k_norm), k_, hd, dspark_kv_, hd, dspark_theta_scale_, pos_, R, dspark_eps_,
++                       st_);
++        ring(k_, dl.dk);
++        ring(v_, dl.dv);
++        inkling_dspark_attend(df2_q_, dl.dk, dl.dv, pos_, R, score_, df2_att_, hd, dspark_heads_, dspark_kv_, scale, st_,
++                              dspark_window_, dspark_ring_, nullptr, 0, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{});
++        blin(L.o_proj, df2_att_, df2_o_, R);
++        inkling_df2_conv(df2_o_, df2_dyn_, fp(L.attn_conv_base), 1, d_blk_attn_, n_embd_, R, df2_group_, st_);
++        axpy(d_blk_attn_, 1.f, d_blk_x_, n_embd_ * R, true, st_);
++        rms_norm(d_blk_x_, fp(L.ffn_norm), d_blk_xn_, n_embd_, R, dspark_eps_, st_);
++        blin(L.ffn_conv_proj, d_blk_xn_, df2_dyn_, R);
++        inkling_df2_conv(d_blk_xn_, df2_dyn_, fp(L.ffn_conv_base), 0, df2_xc_, n_embd_, R, df2_group_, st_);
++        blin(L.gate_up, df2_xc_, d_blk_gate_, R);
++        inkling_swiglu_gate_up_q8_1(d_blk_gate_, d_blk_q8ff_, dspark_ff_, R, st_);
++        blin(L.down_proj, d_blk_gate_, df2_o_, R, d_blk_q8ff_, kernels::native_q8_1_bytes(dspark_ff_));
++        inkling_df2_conv(df2_o_, df2_dyn_, fp(L.ffn_conv_base), 1, d_blk_attn_, n_embd_, R, df2_group_, st_);
++        axpy(d_blk_attn_, 1.f, d_blk_x_, n_embd_ * R, true, st_);
++    }
++    const int steps = (int) std::min<int64_t>({(int64_t) R - 1, (int64_t) opt_.window - 1, opt_.max_context - pos_ - 1});
++    if (steps <= 0) return;
++    if (timing) {
++        ck(cudaStreamSynchronize(cs(st_)), "df2 time");
++        t1 = std::chrono::steady_clock::now();
++    }
++    rms_norm(d_blk_x_ + E, fp(df2_out_norm_), df2_fin_, n_embd_, steps, dspark_eps_, st_);
++    Dev head = output_;
++    head.n_out = draft_rows();
++    lin(head, df2_fin_, df2_logits_, steps);
++    inkling_df2_topk(df2_logits_, head.n_out, head.n_out, steps, df2_topv_, df2_topi_, df2_topk_scr_, st_);
++    lin(df2_sel_hidden_, df2_fin_, df2_gate_, steps);
++    inkling_df2_lattice(df2_topi_, df2_topv_, df2_gate_, df2_sel_prev_.p, df2_sel_next_.p, token, steps, dspark_rank_,
++                        df2_cap_after_ ? df2_cap_ : 0.0f, df2_lat_, st_);
++    const int K = df2_topk_;
++    ck(cudaMemcpyAsync(h_df2_ids_, df2_topi_, (size_t) steps * K * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
++       "df2 ids");
++    ck(cudaMemcpyAsync(h_df2_lat_, df2_lat_, (size_t) steps * K * K * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
++       "df2 lattice");
++    ck(cudaStreamSynchronize(cs(st_)), "df2 block");
++    int pred = 0;
++    for (int i = 0; i < steps; ++i) {
++        const float* sc = h_df2_lat_ + (size_t) i * K * K + (size_t) pred * K;
++        int best = 0;
++        for (int k = 1; k < K; ++k)
++            if (sc[k] > sc[best]) best = k;
++        double sum = 0.0;
++        for (int k = 0; k < K; ++k) sum += std::exp((double) (sc[k] - sc[best]));
++        const int32_t id = h_df2_ids_[(size_t) i * K + best];
++        if (id < 0) break;
++        h_block_[i] = {id, (float) (1.0 / sum)};
++        pred = best;
++        block_n_ = i + 1;
++    }
++}
++
+ void Inkling2::save_draft_extra(int64_t pos, uint8_t* dst) {
+     if (!dspark_) return;
+     ck(cudaStreamSynchronize(cs(st_)), "save dspark extra");
+diff --git a/src/poly/inkling2.hpp b/src/poly/inkling2.hpp
+index 5a1a21ca..c196ce7e 100644
+--- a/src/poly/inkling2.hpp
++++ b/src/poly/inkling2.hpp
+@@ -212,6 +212,30 @@ private:
+     void* dspark_head_graph_ = nullptr;
+     void* dspark_markov_graph_ = nullptr;
+ 
++    // P100 port: the DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2 as a llama.cpp "dflash" GGUF with a candidate
++    // selector).  It runs on the DSpark plumbing (dspark_ is set too: taps, the local K/V rings, prompt-cache rows,
++    // the draft window); only its weights, context update, block pass and head are its own.
++    struct Df2Layer {
++        Dev attn_norm, ffn_norm, q_norm, k_norm, attn_conv_base, ffn_conv_base;
++        Dev qkv, q_proj, k_proj, v_proj, o_proj, gate_up, gate_proj, up_proj, down_proj, attn_conv_proj, ffn_conv_proj;
++    };
++    bool dflash2_ = false;
++    int df2_topk_ = 16, df2_group_ = 16, df2_mask_tok_ = 200056, df2_dyn_n_ = 0;
++    float df2_cap_ = 30.0f;
++    bool df2_cap_after_ = true;
++    std::vector<Df2Layer> df2_l_;
++    Dev df2_fc_, df2_hidden_norm_, df2_out_norm_, df2_sel_hidden_, df2_sel_prev_, df2_sel_next_;
++    float *df2_mask_rows_ = nullptr, *df2_xc_ = nullptr, *df2_dyn_ = nullptr, *df2_q_ = nullptr, *df2_att_ = nullptr;
++    float *df2_o_ = nullptr, *df2_fin_ = nullptr, *df2_logits_ = nullptr, *df2_gate_ = nullptr, *df2_topv_ = nullptr;
++    float *df2_lat_ = nullptr;
++    int32_t* df2_topi_ = nullptr;
++    void* df2_topk_scr_ = nullptr;
++    float* h_df2_lat_ = nullptr;
++    int32_t* h_df2_ids_ = nullptr;
++    void load_drafter_df2();
++    void df2_commit(int64_t pos, int n);
++    void df2_block(int32_t token);
++
+     // STRATA_INK_ZHA=REFS: ZHA index over the global layers' keys/values (inkling2_zha.cu).
+     struct ZSlot {
+         int8_t *kc = nullptr, *vc = nullptr;      ///< 4-bit leaves in pinned host RAM
+diff --git a/src/poly/kernels_inkling2.cu b/src/poly/kernels_inkling2.cu
+index b5c142d0..8cfda9d8 100644
+--- a/src/poly/kernels_inkling2.cu
++++ b/src/poly/kernels_inkling2.cu
+@@ -2229,6 +2229,10 @@ void inkling_dspark_attend(const float* q, const uint16_t* kcache, const uint16_
+         inkling_attend_split_gqa_kernel<3, true, false><<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
+             q, kcache, vcache, nullptr, nullptr, 0, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+             window, ring, at, kq8, vq8, kq4, vq4, nullptr, nullptr);
++    } else if (dim == 128 && n_head == kv_heads * 4) {   // P100 port: DFlash 2's 32 / 8 heads, a K/V row read once
++        inkling_attend_split_gqa_kernel<4, true, false><<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
++            q, kcache, vcache, nullptr, nullptr, 0, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
++            window, ring, at, kq8, vq8, kq4, vq4, nullptr, nullptr);
+     } else {
+         inkling_attend_split_kernel<true><<<dim3(n_splits, n_head, rows), 128, 0, cs(stream)>>>(
+             q, kcache, vcache, nullptr, nullptr, 0, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+@@ -4181,4 +4185,195 @@ void inkling_dspark_prep_rnn_step_row(const float* state, const uint16_t* w1_row
+     ck("inkling_dspark_prep_rnn_step_row");
+ }
+ 
++// ---- P100 port: DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2) ------------------------------------------------------
++// Same math as llama.cpp's src/models/dflash2.cpp (b12777), with Inkling's "after_correction" selector soft cap.
++namespace df2k {
++
++// y = (dyn[r][g + G(0 + 2s)] + base[c + E(0 + 2s)]) * x[r][c] + (dyn[r][g + G(1 + 2s)] + base[c + E(1 + 2s)]) * x[r-1][c]
++// with g = c / group: llama.cpp's build_dflash2_conv for a 2-tap kernel, rows of one block (x[-1] = 0).
++__global__ void conv2_kernel(const float* __restrict__ x, const float* __restrict__ dyn, const float* __restrict__ base,
++                             int side, float* __restrict__ y, int n_embd, int group, int n_groups) {
++    const int c = blockIdx.x * blockDim.x + threadIdx.x;
++    const int r = blockIdx.y;
++    if (c >= n_embd) return;
++    const int g = c / group;
++    const float* d = dyn + (size_t) r * 4 * n_groups;
++    const float w0 = d[g + n_groups * (0 + 2 * side)] + base[c + (size_t) n_embd * (0 + 2 * side)];
++    const float w1 = d[g + n_groups * (1 + 2 * side)] + base[c + (size_t) n_embd * (1 + 2 * side)];
++    float v = w0 * x[(size_t) r * n_embd + c];
++    if (r > 0) v += w1 * x[(size_t) (r - 1) * n_embd + c];
++    y[(size_t) r * n_embd + c] = v;
++}
++
++constexpr int K = 16, T = 256;
++
++// A block's top-K (values, ids) of `n` entries at `src` (ids = index + id0 when `ids_in` is null), K-way merge of the
++// threads' sorted local lists.
++__device__ void block_topk(const float* __restrict__ src, const int32_t* __restrict__ ids_in, int64_t n, int64_t id0,
++                           float* __restrict__ out_v, int32_t* __restrict__ out_i) {
++    float v[K];
++    int32_t id[K];
++#pragma unroll
++    for (int j = 0; j < K; ++j) { v[j] = -INFINITY; id[j] = -1; }
++    for (int64_t i = threadIdx.x; i < n; i += T) {
++        const float x = src[i];
++        if (!(x > v[K - 1])) continue;
++        const int32_t xi = ids_in ? ids_in[i] : (int32_t) (i + id0);
++        int j = K - 1;
++        while (j > 0 && v[j - 1] < x) { v[j] = v[j - 1]; id[j] = id[j - 1]; --j; }
++        v[j] = x; id[j] = xi;
++    }
++    __shared__ float sv[T / 32];
++    __shared__ int st[T / 32];
++    __shared__ int winner;
++    int h = 0;
++    for (int round = 0; round < K; ++round) {
++        float my = h < K ? v[h] : -INFINITY;
++        int who = threadIdx.x;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, my, o);
++            const int ow = __shfl_xor_sync(0xffffffffu, who, o);
++            if (ov > my || (ov == my && ow < who)) { my = ov; who = ow; }
++        }
++        if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = my; st[threadIdx.x >> 5] = who; }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            float b = sv[0]; int w = st[0];
++            for (int k = 1; k < T / 32; ++k) if (sv[k] > b || (sv[k] == b && st[k] < w)) { b = sv[k]; w = st[k]; }
++            winner = w;
++            out_v[round] = b;
++        }
++        __syncthreads();
++        if (threadIdx.x == winner) {
++            out_i[round] = h < K ? id[h] : -1;
++            ++h;
++        }
++        __syncthreads();
++    }
++}
++
++// stage 1: chunk `blockIdx.x` (CH values) of row `blockIdx.y`, staged in shared memory; K rounds of a block argmax
++// (no per-thread lists, which spilled to local memory: 478 us for 3 rows of 200K)
++constexpr int CH = 4096, PER = CH / T;
++__global__ void __launch_bounds__(T) topk1_kernel(const float* __restrict__ logits, int64_t n, int64_t stride, int64_t chunk,
++                                                  float* __restrict__ pv, int32_t* __restrict__ pi) {
++    __shared__ float sv[CH];
++    __shared__ float wv[T / 32];
++    __shared__ int wi[T / 32];
++    const int64_t a = blockIdx.x * (int64_t) CH;
++    const float* src = logits + (size_t) blockIdx.y * stride;
++    for (int i = threadIdx.x; i < CH; i += T) sv[i] = a + i < n ? src[a + i] : -INFINITY;
++    __syncthreads();
++    const size_t o = ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * K;
++    for (int round = 0; round < K; ++round) {
++        float best = -INFINITY;
++        int bi = threadIdx.x;
++#pragma unroll
++        for (int j = 0; j < PER; ++j) {
++            const int i = threadIdx.x + j * T;
++            const float x = sv[i];
++            if (x > best) { best = x; bi = i; }
++        }
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, best, off);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++            if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
++        }
++        if ((threadIdx.x & 31) == 0) { wv[threadIdx.x >> 5] = best; wi[threadIdx.x >> 5] = bi; }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            float b2 = wv[0]; int i2 = wi[0];
++            for (int k = 1; k < T / 32; ++k) if (wv[k] > b2 || (wv[k] == b2 && wi[k] < i2)) { b2 = wv[k]; i2 = wi[k]; }
++            pv[o + round] = b2;
++            pi[o + round] = b2 > -INFINITY ? (int32_t) (a + i2) : -1;
++            sv[i2] = -INFINITY;
++        }
++        __syncthreads();
++    }
++    (void) chunk;
++}
++// stage 2: the chunks' lists of row `blockIdx.x`
++__global__ void __launch_bounds__(T) topk2_kernel(const float* __restrict__ pv, const int32_t* __restrict__ pi, int n_chunks,
++                                                  float* __restrict__ out_v, int32_t* __restrict__ out_i) {
++    const size_t o = (size_t) blockIdx.x * n_chunks * K;
++    block_topk(pv + o, pi + o, (int64_t) n_chunks * K, 0, out_v + (size_t) blockIdx.x * K, out_i + (size_t) blockIdx.x * K);
++}
++
++// The selector lattice of block position r + 1 (row r of the drafts): scores[p][k] for the predecessor p (the anchor
++// for r = 0, else row r - 1's candidates) and the candidate k: succ[c_k] . (pred[p] * gate_r) + unary[r][k], then
++// cap * tanh(score / cap) (after_correction; cap <= 0: none).
++constexpr int RK = 256;
++__global__ void __launch_bounds__(T) lattice_kernel(const int32_t* __restrict__ ids, const float* __restrict__ unary,
++                                                    const float* __restrict__ gate, const uint8_t* __restrict__ prev_cb,
++                                                    const uint8_t* __restrict__ next_cb, int32_t anchor, float cap,
++                                                    float* __restrict__ lat) {
++    const int r = blockIdx.x;
++    __shared__ float pr[K][RK + 1], sc[K][RK + 1];
++    __shared__ float g[RK];
++    for (int i = threadIdx.x; i < RK; i += T) g[i] = gate[(size_t) r * RK + i];
++    __syncthreads();
++    for (int i = threadIdx.x; i < 2 * K * (RK / 32); i += T) {
++        const int which = i / (K * (RK / 32)), rest = i % (K * (RK / 32)), row = rest / (RK / 32), part = rest % (RK / 32);
++        if (which == 0) {
++            const int32_t pid = r == 0 ? anchor : ids[(size_t) (r - 1) * K + row];
++            const uint8_t* b = prev_cb + (size_t) pid * (RK / 32) * 34 + (size_t) part * 34;
++            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(b)));
++            const int8_t* q = reinterpret_cast<const int8_t*>(b + 2);
++#pragma unroll
++            for (int j = 0; j < 32; ++j) pr[row][part * 32 + j] = d * (float) q[j] * g[part * 32 + j];
++        } else {
++            const int32_t cid = ids[(size_t) r * K + row];
++            const uint8_t* b = next_cb + (size_t) cid * (RK / 32) * 34 + (size_t) part * 34;
++            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(b)));
++            const int8_t* q = reinterpret_cast<const int8_t*>(b + 2);
++#pragma unroll
++            for (int j = 0; j < 32; ++j) sc[row][part * 32 + j] = d * (float) q[j];
++        }
++    }
++    __syncthreads();
++    const int p = threadIdx.x / K, k = threadIdx.x % K;
++    float s = 0.0f;
++#pragma unroll 8
++    for (int d = 0; d < RK; ++d) s += pr[p][d] * sc[k][d];
++    s += unary[(size_t) r * K + k];
++    if (cap > 0.0f) s = cap * tanhf(s / cap);
++    lat[(size_t) r * K * K + p * K + k] = s;
++}
++
++}  // namespace df2k
++
++void inkling_df2_conv(const float* x, const float* dyn, const float* base, int side, float* y, int n_embd, int rows,
++                      int group, void* stream) {
++    if (rows <= 0) return;
++    df2k::conv2_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, dyn, base, side, y, n_embd, group,
++                                                                              n_embd / group);
++    ck("inkling_df2_conv");
++}
++
++size_t inkling_df2_topk_scratch(int64_t n_vocab, int rows) {
++    const int n_chunks = (int) ((n_vocab + 4095) / 4096);
++    return (size_t) rows * n_chunks * df2k::K * (sizeof(float) + sizeof(int32_t));
++}
++
++void inkling_df2_topk(const float* logits, int64_t n_vocab, int64_t stride, int rows, float* vals, int32_t* ids,
++                      void* scratch, void* stream) {
++    if (rows <= 0) return;
++    const int64_t chunk = 4096;
++    const int n_chunks = (int) ((n_vocab + chunk - 1) / chunk);
++    float* pv = (float*) scratch;
++    int32_t* pi = (int32_t*) (pv + (size_t) rows * n_chunks * df2k::K);
++    df2k::topk1_kernel<<<dim3(n_chunks, rows), df2k::T, 0, cs(stream)>>>(logits, n_vocab, stride, chunk, pv, pi);
++    df2k::topk2_kernel<<<rows, df2k::T, 0, cs(stream)>>>(pv, pi, n_chunks, vals, ids);
++    ck("inkling_df2_topk");
++}
++
++void inkling_df2_lattice(const int32_t* ids, const float* unary, const float* gate, const void* prev_cb, const void* next_cb,
++                         int32_t anchor, int rows, int rank, float cap, float* lat, void* stream) {
++    if (rows <= 0) return;
++    if (rank != df2k::RK) throw std::invalid_argument("inkling_df2_lattice: selector rank must be 256");
++    df2k::lattice_kernel<<<rows, df2k::T, 0, cs(stream)>>>(ids, unary, gate, (const uint8_t*) prev_cb,
++                                                           (const uint8_t*) next_cb, anchor, cap, lat);
++    ck("inkling_df2_lattice");
++}
++
+ }  // namespace strata::poly
+-- 
+2.43.0
+

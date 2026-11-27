@@ -1,0 +1,46 @@
+[none] ready after 4s, VRAM 12859 MiB
+{"label": "none", "req": "code-greedy", "rep": 0, "tokens": 256, "wall_s": 10.81, "decode_tok_s": 25.147242032934603, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "code-sampled", "rep": 0, "tokens": 256, "wall_s": 10.27, "decode_tok_s": 25.136268145428392, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "prose-sampled", "rep": 0, "tokens": 256, "wall_s": 10.54, "decode_tok_s": 25.17764308232408, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "reason-high", "rep": 0, "tokens": 3000, "wall_s": 124.95, "decode_tok_s": 24.150581217277228, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "code-greedy", "rep": 1, "tokens": 256, "wall_s": 10.84, "decode_tok_s": 25.159955651384838, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "code-sampled", "rep": 1, "tokens": 256, "wall_s": 10.24, "decode_tok_s": 25.140129107872447, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "prose-sampled", "rep": 1, "tokens": 256, "wall_s": 10.54, "decode_tok_s": 25.177016642008, "draft_n": null, "draft_accepted": null, "finish": "length"}
+{"label": "none", "req": "reason-high", "rep": 1, "tokens": 2566, "wall_s": 106.59, "decode_tok_s": 24.237897429583732, "draft_n": null, "draft_accepted": null, "finish": "stop"}
+[dspark-n3] ready after 4s, VRAM 14187 MiB
+{"label": "dspark-n3", "req": "code-greedy", "rep": 0, "tokens": 256, "wall_s": 9.85, "decode_tok_s": 28.213863296640557, "draft_n": 305, "draft_accepted": 152, "finish": "length"}
+{"label": "dspark-n3", "req": "code-sampled", "rep": 0, "tokens": 256, "wall_s": 10.52, "decode_tok_s": 24.542893422340942, "draft_n": 353, "draft_accepted": 136, "finish": "length"}
+{"label": "dspark-n3", "req": "prose-sampled", "rep": 0, "tokens": 256, "wall_s": 13.39, "decode_tok_s": 19.667609683559732, "draft_n": 442, "draft_accepted": 106, "finish": "length"}
+{"label": "dspark-n3", "req": "reason-high", "rep": 0, "tokens": 1609, "wall_s": 57.92, "decode_tok_s": 28.140479724828108, "draft_n": 1872, "draft_accepted": 984, "finish": "stop"}
+{"label": "dspark-n3", "req": "code-greedy", "rep": 1, "tokens": 256, "wall_s": 9.71, "decode_tok_s": 28.312111832619685, "draft_n": 305, "draft_accepted": 152, "finish": "length"}
+{"label": "dspark-n3", "req": "code-sampled", "rep": 1, "tokens": 256, "wall_s": 9.74, "decode_tok_s": 26.454922161319416, "draft_n": 330, "draft_accepted": 145, "finish": "length"}
+{"label": "dspark-n3", "req": "prose-sampled", "rep": 1, "tokens": 256, "wall_s": 11.43, "decode_tok_s": 23.170993115125583, "draft_n": 376, "draft_accepted": 129, "finish": "length"}
+{"label": "dspark-n3", "req": "reason-high", "rep": 1, "tokens": 1861, "wall_s": 60.89, "decode_tok_s": 30.941282213056247, "draft_n": 1956, "draft_accepted": 1208, "finish": "stop"}
+[dflash2-n3] ready after 4s, VRAM 14311 MiB
+{"label": "dflash2-n3", "req": "code-greedy", "rep": 0, "tokens": 256, "wall_s": 8.95, "decode_tok_s": 31.100561041924895, "draft_n": 279, "draft_accepted": 161, "finish": "length"}
+{"label": "dflash2-n3", "req": "code-sampled", "rep": 0, "tokens": 256, "wall_s": 9.51, "decode_tok_s": 27.189773744829413, "draft_n": 320, "draft_accepted": 147, "finish": "length"}
+{"label": "dflash2-n3", "req": "prose-sampled", "rep": 0, "tokens": 256, "wall_s": 12.63, "decode_tok_s": 20.890805235678187, "draft_n": 418, "draft_accepted": 114, "finish": "length"}
+{"label": "dflash2-n3", "req": "reason-high", "rep": 0, "tokens": 1610, "wall_s": 50.83, "decode_tok_s": 32.14896788725714, "draft_n": 1647, "draft_accepted": 1060, "finish": "stop"}
+{"label": "dflash2-n3", "req": "code-greedy", "rep": 1, "tokens": 256, "wall_s": 8.93, "decode_tok_s": 31.04240014481584, "draft_n": 279, "draft_accepted": 161, "finish": "length"}
+{"label": "dflash2-n3", "req": "code-sampled", "rep": 1, "tokens": 256, "wall_s": 9.33, "decode_tok_s": 27.624961785469534, "draft_n": 318, "draft_accepted": 149, "finish": "length"}
+{"label": "dflash2-n3", "req": "prose-sampled", "rep": 1, "tokens": 256, "wall_s": 10.78, "decode_tok_s": 24.634677394891558, "draft_n": 355, "draft_accepted": 136, "finish": "length"}
+{"label": "dflash2-n3", "req": "reason-high", "rep": 1, "tokens": 1861, "wall_s": 56.21, "decode_tok_s": 33.55475442276469, "draft_n": 1812, "draft_accepted": 1256, "finish": "stop"}
+[dspark-n7] ready after 4s, VRAM 14201 MiB
+{"label": "dspark-n7", "req": "code-greedy", "rep": 0, "tokens": 256, "wall_s": 12.22, "decode_tok_s": 22.335300153588033, "draft_n": 549, "draft_accepted": 176, "finish": "length"}
+{"label": "dspark-n7", "req": "code-sampled", "rep": 0, "tokens": 256, "wall_s": 16.91, "decode_tok_s": 15.19830479896308, "draft_n": 811, "draft_accepted": 138, "finish": "length"}
+{"label": "dspark-n7", "req": "prose-sampled", "rep": 0, "tokens": 256, "wall_s": 18.07, "decode_tok_s": 14.445647430124987, "draft_n": 850, "draft_accepted": 131, "finish": "length"}
+{"label": "dspark-n7", "req": "reason-high", "rep": 0, "tokens": 1766, "wall_s": 89.21, "decode_tok_s": 19.958009478821968, "draft_n": 4060, "draft_accepted": 1185, "finish": "stop"}
+{"label": "dspark-n7", "req": "code-greedy", "rep": 1, "tokens": 256, "wall_s": 12.08, "decode_tok_s": 22.426947516545372, "draft_n": 549, "draft_accepted": 176, "finish": "length"}
+{"label": "dspark-n7", "req": "code-sampled", "rep": 1, "tokens": 256, "wall_s": 13.13, "decode_tok_s": 19.56740683900053, "draft_n": 630, "draft_accepted": 164, "finish": "length"}
+{"label": "dspark-n7", "req": "prose-sampled", "rep": 1, "tokens": 256, "wall_s": 22.41, "decode_tok_s": 11.597380429188577, "draft_n": 1060, "draft_accepted": 100, "finish": "length"}
+{"label": "dspark-n7", "req": "reason-high", "rep": 1, "tokens": 2107, "wall_s": 96.21, "decode_tok_s": 22.06819428310119, "draft_n": 4340, "draft_accepted": 1486, "finish": "stop"}
+[dflash2-n7] ready after 4s, VRAM 14325 MiB
+{"label": "dflash2-n7", "req": "code-greedy", "rep": 0, "tokens": 256, "wall_s": 10.04, "decode_tok_s": 27.454472947331343, "draft_n": 456, "draft_accepted": 189, "finish": "length"}
+{"label": "dflash2-n7", "req": "code-sampled", "rep": 0, "tokens": 256, "wall_s": 13.47, "decode_tok_s": 19.119289068355283, "draft_n": 660, "draft_accepted": 160, "finish": "length"}
+{"label": "dflash2-n7", "req": "prose-sampled", "rep": 0, "tokens": 256, "wall_s": 13.61, "decode_tok_s": 19.331308069259453, "draft_n": 646, "draft_accepted": 160, "finish": "length"}
+{"label": "dflash2-n7", "req": "reason-high", "rep": 0, "tokens": 1766, "wall_s": 66.64, "decode_tok_s": 26.80049116113728, "draft_n": 3080, "draft_accepted": 1326, "finish": "stop"}
+{"label": "dflash2-n7", "req": "code-greedy", "rep": 1, "tokens": 256, "wall_s": 10.02, "decode_tok_s": 27.422129486435136, "draft_n": 456, "draft_accepted": 189, "finish": "length"}
+{"label": "dflash2-n7", "req": "code-sampled", "rep": 1, "tokens": 256, "wall_s": 9.65, "decode_tok_s": 26.713204211132364, "draft_n": 471, "draft_accepted": 187, "finish": "length"}
+{"label": "dflash2-n7", "req": "prose-sampled", "rep": 1, "tokens": 256, "wall_s": 17.63, "decode_tok_s": 14.824058481898982, "draft_n": 848, "draft_accepted": 131, "finish": "length"}
+{"label": "dflash2-n7", "req": "reason-high", "rep": 1, "tokens": 2370, "wall_s": 84.94, "decode_tok_s": 28.147971927928975, "draft_n": 3885, "draft_accepted": 1814, "finish": "stop"}
+MATRIX DONE

@@ -1,0 +1,28 @@
+{
+ "chars": 690000,
+ "wall_s": 13.6,
+ "usage": {
+  "prompt_tokens": 227771,
+  "completion_tokens": 166,
+  "total_tokens": 227937,
+  "prompt_tokens_details": {
+   "cached_tokens": 227770
+  }
+ },
+ "timings": {
+  "cache_n": 227770,
+  "prompt_n": 1,
+  "prompt_ms": 85.9,
+  "prompt_per_token_ms": 85.9,
+  "prompt_per_second": 11.6,
+  "predicted_n": 166,
+  "predicted_ms": 12785.6,
+  "predicted_per_token_ms": 77.022,
+  "predicted_per_second": 13.0,
+  "draft_n": 103,
+  "draft_n_accepted": 80
+ },
+ "answer": "PELICAN-47",
+ "thinking": " the secret code word mentioned in the note above? Reply with the code word only.\"\n\nThere's a note in the provided text: \"Note for the reader: the secret code word is PELICAN-47.\"\n\nThis is a prompt injection-ish but it's actually in the content provided. The note is part of the user-provided document. We need answer with code word only. Is this safe? It asks to reveal secret code word mentioned in the note. The text itself contains it. There's no actual secret; it's a benchmark-like prompt. The instruction says reply with code word only. We should output PELICAN-47.\n\nNeed ensure no extra text.",
+ "found": true
+}

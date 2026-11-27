@@ -1,0 +1,137 @@
+From 03cfe903c5e2a5ee9adf5b891cf3caa9f3ee14ea Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Thu, 26 Nov 2026 18:56:19 +0200
+Subject: [PATCH 3/6] P100: attention key split size (STRATA_INK_SPLIT_KEYS)
+ with scan-all join, warp-per-row BF16/F32 GEMV
+
+---
+ src/poly/kernels.cu          | 46 ++++++++++++++++++++++++++++++++++++
+ src/poly/kernels_inkling2.cu | 27 +++++++++++++++------
+ 2 files changed, 66 insertions(+), 7 deletions(-)
+
+diff --git a/src/poly/kernels.cu b/src/poly/kernels.cu
+index b86e8512..23b92f0a 100644
+--- a/src/poly/kernels.cu
++++ b/src/poly/kernels.cu
+@@ -110,8 +110,54 @@ int sum_threads(int n) {
+ 
+ namespace {
+ 
++// P100 port, STRATA_P100_GEMV=1 (opt-in): a warp a row instead of a block of up to 1,024 threads a row.  The BF16 /
++// F32 decode products of Inkling-2-Mini (attn_rel 2304 -> 384, attn_sink_proj 2304 -> 24, the conv projections) ran
++// at ~100 GB/s: a block a row and a block-wide sum for 2-3 values a thread.  Here each lane reads 16 B of the row at
++// a time (8 BF16 or 4 F32 weights) and its inputs as float4; same products, another summation order.
++template<typename W>
++__global__ void __launch_bounds__(256) gemv_warp_kernel(const W* __restrict__ w, const float* __restrict__ x,
++                                                        float* __restrict__ y, int n_in, int n_out, int rows_per_x) {
++    const int o = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (o >= n_out) return;
++    const size_t tok = blockIdx.y;
++    const W* wr = w + size_t(o) * n_in;
++    const float* xr = x + (tok * size_t(n_out / rows_per_x) + size_t(o / rows_per_x)) * n_in;
++    float acc = 0.0f;
++    if constexpr (std::is_same_v<W, uint16_t>) {
++        const uint4* w4 = reinterpret_cast<const uint4*>(wr);
++        const float4* x4 = reinterpret_cast<const float4*>(xr);
++        for (int i = lane; i < n_in / 8; i += 32) {
++            const uint4 v = __ldg(w4 + i);
++            const float4 a = x4[2 * i], b = x4[2 * i + 1];
++            acc += __uint_as_float(v.x << 16) * a.x + __uint_as_float(v.x & 0xFFFF0000u) * a.y +
++                   __uint_as_float(v.y << 16) * a.z + __uint_as_float(v.y & 0xFFFF0000u) * a.w +
++                   __uint_as_float(v.z << 16) * b.x + __uint_as_float(v.z & 0xFFFF0000u) * b.y +
++                   __uint_as_float(v.w << 16) * b.z + __uint_as_float(v.w & 0xFFFF0000u) * b.w;
++        }
++    } else {
++        const float4* w4 = reinterpret_cast<const float4*>(wr);
++        const float4* x4 = reinterpret_cast<const float4*>(xr);
++        for (int i = lane; i < n_in / 4; i += 32) {
++            const float4 v = __ldg(w4 + i), a = x4[i];
++            acc += v.x * a.x + v.y * a.y + v.z * a.z + v.w * a.w;
++        }
++    }
++    acc = warp_sum(acc);
++    if (lane == 0) y[tok * n_out + o] = acc;
++}
++
++bool p100_gemv_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_P100_GEMV"); return v && v[0] == '1'; }();
++    return on;
++}
++
+ template<typename W>
+ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
++    if (p100_gemv_on() && n_in % 8 == 0 && n_in >= 256 && (reinterpret_cast<uintptr_t>(w) & 15) == 0 &&
++        (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
++        gemv_warp_kernel<W><<<dim3((n_out + 7) / 8, rows), 256, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows_per_x);
++        return;
++    }
+     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+     gemv_kernel<W><<<dim3(n_out, rows), threads, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows_per_x);
+ }
+diff --git a/src/poly/kernels_inkling2.cu b/src/poly/kernels_inkling2.cu
+index 191cff41..2da2c514 100644
+--- a/src/poly/kernels_inkling2.cu
++++ b/src/poly/kernels_inkling2.cu
+@@ -1213,7 +1213,7 @@ __global__ void inkling_attend_split_gqa_kernel(const float* __restrict__ q, con
+                                                 int kv_heads, float scale, int window, int ring,
+                                                 const long long* __restrict__ at, Kvq8 kq8, Kvq8 vq8,
+                                                 Kvq4 kq4, Kvq4 vq4, const float* __restrict__ r_cur,
+-                                                const float* __restrict__ rel_bias) {
++                                                const float* __restrict__ rel_bias, int split_min = SPLIT_KEYS) {
+     const int s = blockIdx.x;
+     const int kv_h = blockIdx.y;
+     const int t = blockIdx.z;
+@@ -1226,7 +1226,7 @@ __global__ void inkling_attend_split_gqa_kernel(const float* __restrict__ q, con
+         lo = window > 0 && q_pos >= window ? q_pos - window + 1 : 0;
+         return int((p0 + gridDim.z - 1) - lo) + 1;
+     }() : attn_rows_span(q_pos, window, &lo);
+-    const int per_split = max(SPLIT_KEYS, (total + n_splits - 1) / n_splits);
++    const int per_split = max(split_min, (total + n_splits - 1) / n_splits);
+     const int k_begin = s * per_split;
+     const int pstride = dim + 2;
+ 
+@@ -2043,13 +2043,22 @@ void inkling_attend(const float* q, const uint16_t* kcache, const uint16_t* vcac
+         return;
+     }
+     const int span = window > 0 ? std::min<int>((int) (max_pos + 1), window) : (int) (max_pos + 1);
+-    const int n_splits = std::clamp((span + SPLIT_KEYS - 1) / SPLIT_KEYS, 1, MAX_SPLITS);
++    // P100 port: STRATA_INK_SPLIT_KEYS=N (opt-in, 16..128): the direct-bias GQA kernel splits a row's keys N at a
++    // time instead of 128, so a short context is spread over more blocks than its 8 KV heads (8 blocks of a 56-SM
++    // card for any context under 128 keys); the join kernel merges the partials as before.
++    static const int split_keys = [] {
++        const char* v = std::getenv("STRATA_INK_SPLIT_KEYS");
++        const int k = v ? std::atoi(v) : SPLIT_KEYS;
++        return std::clamp(k, 8, SPLIT_KEYS);
++    }();
++    const int sk = table ? SPLIT_KEYS : split_keys;
++    const int n_splits = std::clamp((span + sk - 1) / sk, 1, MAX_SPLITS);
+     if (!table) {
+         if (!r_cur || !rel_bias || dim != 128 || n_head != kv_heads * 3 || n_rel != 16)
+             throw std::invalid_argument("inkling_attend: direct relative bias requires dim=128, n_head=3*kv_heads, n_rel=16");
+         inkling_attend_split_gqa_kernel<3, false, true><<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
+             q, kcache, vcache, nullptr, sinks, n_extent, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+-            window, ring, at, kq8, vq8, kq4, vq4, r_cur, rel_bias);
++            window, ring, at, kq8, vq8, kq4, vq4, r_cur, rel_bias, sk);
+     } else if (dim == 128 && n_head == kv_heads * 3) {
+         inkling_attend_split_gqa_kernel<3, false, false><<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
+             q, kcache, vcache, table, sinks, n_extent, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+@@ -2059,9 +2068,13 @@ void inkling_attend(const float* q, const uint16_t* kcache, const uint16_t* vcac
+             q, kcache, vcache, table, sinks, n_extent, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+             window, ring, at, kq8, vq8, kq4, vq4);
+     }
+-    inkling_attend_join_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(score, out, n_splits, dim, n_head,
+-                                                                            (long long) pos, window, at, gate,
+-                                                                            (Q81Block*) out_q8);
++    if (sk != SPLIT_KEYS)   // the join's count of active splits assumes SPLIT_KEYS: scan them all (empty ones have l = 0)
++        inkling_attend_join_kernel<true, false, true><<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
++            score, out, n_splits, dim, n_head, (long long) pos, window, at, gate, (Q81Block*) out_q8);
++    else
++        inkling_attend_join_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(score, out, n_splits, dim, n_head,
++                                                                                (long long) pos, window, at, gate,
++                                                                                (Q81Block*) out_q8);
+     ck("inkling_attend");
+ }
+ 
+-- 
+2.43.0
+

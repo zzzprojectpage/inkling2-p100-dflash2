@@ -1,0 +1,182 @@
+From 887d1fd645f6761e743d3e2ced88e4b07a7ec343 Mon Sep 17 00:00:00 2001
+From: P100 port <p100@localhost>
+Date: Thu, 26 Nov 2026 20:06:17 +0200
+Subject: [PATCH 5/6] P100: vectorized q8 KV decode attention
+ (STRATA_INK_ATTN_Q8V), CLI --tokens @file, debug cache print
+
+---
+ src/poly/kernels_inkling2.cu | 123 +++++++++++++++++++++++++++++++++++
+ src/poly/main.cpp            |   9 ++-
+ 2 files changed, 131 insertions(+), 1 deletion(-)
+
+diff --git a/src/poly/kernels_inkling2.cu b/src/poly/kernels_inkling2.cu
+index 2da2c514..b5c142d0 100644
+--- a/src/poly/kernels_inkling2.cu
++++ b/src/poly/kernels_inkling2.cu
+@@ -2007,6 +2007,123 @@ static void launch_inkling_attend_mma(bool whole, const float* q, const uint16_t
+                                       int n_splits, int dim, int n_head, int kv_heads, float scale, int window,
+                                       int ring, const long long* at, Kvq8 kq8, Kvq8 vq8, Kvq4 kq4, Kvq4 vq4,
+                                       const float* r_cur, const float* rel_bias, void* stream);
++// P100 port, STRATA_INK_ATTN_Q8V=1 (opt-in): inkling_attend_split_gqa_kernel<3, false, true> for a q8_0 K and V cache
++// with dim 128, a lane reading 4 consecutive codes of a row (one 32-bit load) instead of one code at four places:
++// the cache is read in 128-byte rows a warp, one load instruction a key and side.  Same arithmetic per key, the dot
++// summed in another order (rounding-level).
++__global__ void __launch_bounds__(128) inkling_attend_split_gqa_q8v_kernel(
++    const float* __restrict__ q, const float* __restrict__ sinks, int n_extent, long long pos, float* __restrict__ partials,
++    int n_splits, int n_head, int kv_heads, float scale, int window, int ring, const long long* __restrict__ at,
++    Kvq8 kq8, Kvq8 vq8, const float* __restrict__ r_cur, const float* __restrict__ rel_bias, int split_min) {
++    constexpr int PER = 3, dim = 128;
++    const int s = blockIdx.x, kv_h = blockIdx.y, t = blockIdx.z, h_base = kv_h * PER;
++    const long long q_pos = at ? at[2 * t] : pos + t;
++    long long lo;
++    const int total = attn_rows_span(q_pos, window, &lo);
++    const int per_split = max(split_min, (total + n_splits - 1) / n_splits);
++    const int k_begin = s * per_split;
++    const int pstride = dim + 2;
++    if (k_begin >= total) {
++        if (threadIdx.x == 0)
++            for (int p = 0; p < PER; ++p) {
++                float* dst = partials + (((size_t(t) * n_head + (h_base + p)) * n_splits + s) * pstride);
++                dst[dim] = 0.0f;
++                dst[dim + 1] = 0.0f;
++            }
++        return;
++    }
++    const int k_end = min(total, k_begin + per_split);
++    const int kv_width = kv_heads * dim, kv_swidth = kv_heads * (dim >> 5);
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    float q4[PER][4], o4[PER][4], m_w[PER], l_w[PER], r_lane[PER], neg_sink[PER];
++#pragma unroll
++    for (int p = 0; p < PER; ++p) {
++        const int h = h_base + p;
++        const float4 qv = reinterpret_cast<const float4*>(q + (size_t(t) * n_head + h) * dim)[lane];
++        q4[p][0] = qv.x * scale; q4[p][1] = qv.y * scale; q4[p][2] = qv.z * scale; q4[p][3] = qv.w * scale;
++        o4[p][0] = o4[p][1] = o4[p][2] = o4[p][3] = 0.0f;
++        m_w[p] = -INFINITY;
++        l_w[p] = 0.0f;
++        r_lane[p] = (lane < 16) ? r_cur[(size_t(t) * n_head + h) * 16 + lane] : 0.0f;
++        neg_sink[p] = -sinks[size_t(t) * n_head + h];
++    }
++    // keys in groups of UN a warp: every load of a group is issued before the first key's math (the loop was one
++    // dependent load -> reduce -> exp chain a key)
++    constexpr int UN = 4;
++    for (int off0 = k_begin + warp; off0 < k_end; off0 += 4 * UN) {
++        int kw[UN], vw[UN];
++        float ks[UN], vs[UN], rb[UN];
++        long long jj[UN];
++#pragma unroll
++        for (int u = 0; u < UN; ++u) {
++            const int off = off0 + 4 * u;
++            const long long j = lo + (off < k_end ? off : k_begin);
++            jj[u] = j;
++            const size_t row = size_t(ring > 0 ? j % ring : j);
++            const size_t k_off = row * kv_width + size_t(kv_h) * dim + 4 * lane;
++            const size_t s_off = row * kv_swidth + size_t(kv_h) * (dim >> 5) + (lane >> 3);
++            kw[u] = __ldg(reinterpret_cast<const int*>(kq8.codes + k_off));
++            ks[u] = __half2float(__ushort_as_half(__ldg(kq8.scales + s_off)));
++            vw[u] = __ldg(reinterpret_cast<const int*>(vq8.codes + k_off));
++            vs[u] = __half2float(__ushort_as_half(__ldg(vq8.scales + s_off)));
++            const long long dist = q_pos - j;
++            rb[u] = (lane < 16 && dist < n_extent) ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.0f;
++        }
++#pragma unroll
++        for (int u = 0; u < UN; ++u) {
++            if (off0 + 4 * u >= k_end) break;
++            const int kwu = kw[u], vwu = vw[u];
++            const float k0 = float((int8_t) (kwu & 0xFF)) * ks[u], k1 = float((int8_t) ((kwu >> 8) & 0xFF)) * ks[u];
++            const float k2 = float((int8_t) ((kwu >> 16) & 0xFF)) * ks[u], k3 = float((int8_t) (kwu >> 24)) * ks[u];
++            float dot[PER];
++#pragma unroll
++            for (int p = 0; p < PER; ++p)
++                dot[p] = q4[p][0] * k0 + q4[p][1] * k1 + q4[p][2] * k2 + q4[p][3] * k3 + r_lane[p] * rb[u];
++            const float v0 = float((int8_t) (vwu & 0xFF)) * vs[u], v1 = float((int8_t) ((vwu >> 8) & 0xFF)) * vs[u];
++            const float v2 = float((int8_t) ((vwu >> 16) & 0xFF)) * vs[u], v3 = float((int8_t) (vwu >> 24)) * vs[u];
++#pragma unroll
++            for (int p = 0; p < PER; ++p) {
++                const float score = warp_sum(dot[p]) + neg_sink[p];
++                const float m_new = fmaxf(m_w[p], score);
++                const float alpha = l_w[p] > 0.0f ? expf(m_w[p] - m_new) : 0.0f;
++                const float wv = expf(score - m_new);
++                o4[p][0] = o4[p][0] * alpha + wv * v0;
++                o4[p][1] = o4[p][1] * alpha + wv * v1;
++                o4[p][2] = o4[p][2] * alpha + wv * v2;
++                o4[p][3] = o4[p][3] * alpha + wv * v3;
++                l_w[p] = l_w[p] * alpha + wv;
++                m_w[p] = m_new;
++            }
++        }
++        (void) jj;
++    }
++    __shared__ float sm_m[4], sm_l[4];
++    __shared__ __align__(16) float sm_o[4][128];
++    for (int p = 0; p < PER; ++p) {
++        if (lane == 0) sm_m[warp] = m_w[p], sm_l[warp] = l_w[p];
++        reinterpret_cast<float4*>(sm_o[warp])[lane] = make_float4(o4[p][0], o4[p][1], o4[p][2], o4[p][3]);
++        __syncthreads();
++        if (threadIdx.x < dim) {
++            const int d = threadIdx.x;
++            float mb = -INFINITY, lb = 0.0f, ob = 0.0f;
++            for (int w = 0; w < 4; ++w) {
++                if (sm_l[w] > 0.0f) {
++                    const float mn = fmaxf(mb, sm_m[w]);
++                    const float a = lb > 0.0f ? expf(mb - mn) : 0.0f;
++                    const float b = expf(sm_m[w] - mn);
++                    lb = lb * a + sm_l[w] * b;
++                    ob = ob * a + sm_o[w][d] * b;
++                    mb = mn;
++                }
++            }
++            float* dst = partials + (((size_t(t) * n_head + (h_base + p)) * n_splits + s) * pstride);
++            dst[d] = ob;
++            if (d == 0) dst[dim] = mb, dst[dim + 1] = lb;
++        }
++        __syncthreads();
++    }
++}
++
+ static bool launch_inkling_attend_mma_v2(bool whole, const float* q, const uint16_t* kcache, const uint16_t* vcache,
+                                          const float* sinks, int n_extent, long long pos, int rows, float* partials,
+                                          int n_splits, int dim, int n_head, int kv_heads, float scale, int window,
+@@ -2056,6 +2173,12 @@ void inkling_attend(const float* q, const uint16_t* kcache, const uint16_t* vcac
+     if (!table) {
+         if (!r_cur || !rel_bias || dim != 128 || n_head != kv_heads * 3 || n_rel != 16)
+             throw std::invalid_argument("inkling_attend: direct relative bias requires dim=128, n_head=3*kv_heads, n_rel=16");
++        static const bool q8v = [] { const char* v = std::getenv("STRATA_INK_ATTN_Q8V"); return v && v[0] == '1'; }();
++        if (q8v && kq8.codes && vq8.codes && !kq4.codes && !vq4.codes)
++            inkling_attend_split_gqa_q8v_kernel<<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
++                q, sinks, n_extent, (long long) pos, score, n_splits, n_head, kv_heads, scale, window, ring, at, kq8, vq8,
++                r_cur, rel_bias, sk);
++        else
+         inkling_attend_split_gqa_kernel<3, false, true><<<dim3(n_splits, kv_heads, rows), 128, 0, cs(stream)>>>(
+             q, kcache, vcache, nullptr, sinks, n_extent, (long long) pos, score, n_splits, dim, n_head, kv_heads, scale,
+             window, ring, at, kq8, vq8, kq4, vq4, r_cur, rel_bias, sk);
+diff --git a/src/poly/main.cpp b/src/poly/main.cpp
+index 62166ba0..f1b8e39b 100644
+--- a/src/poly/main.cpp
++++ b/src/poly/main.cpp
+@@ -24,6 +24,7 @@
+ #include <deque>
+ #include <filesystem>
+ #include <fstream>
++#include <iterator>
+ #include <functional>
+ #include <iostream>
+ #include <mutex>
+@@ -1691,7 +1692,13 @@ int main(int argc, char** argv) {
+         else if (a == "--min-p") s.min_p = std::strtof(val(), nullptr);
+         else if (a == "--seed") s.seed = std::strtoull(val(), nullptr, 10);
+         else if (a == "--tokens" || a == "--eos-ids" || a == "--follow") {
+-            if (!parse_ids(val(), a == "--tokens" ? ids : a == "--eos-ids" ? eos : follow)) {
++            std::string list = val();
++            if (!list.empty() && list[0] == '@') {   // P100 port: @FILE (a long prompt is past the argument length limit)
++                std::ifstream in(list.substr(1));
++                list.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++                while (!list.empty() && (list.back() == '\n' || list.back() == '\r' || list.back() == ' ')) list.pop_back();
++            }
++            if (!parse_ids(list.c_str(), a == "--tokens" ? ids : a == "--eos-ids" ? eos : follow)) {
+                 std::fprintf(stderr, "strata-poly: %s takes token ids separated by commas\n", a.c_str());
+                 return 2;
+             }
+-- 
+2.43.0
+

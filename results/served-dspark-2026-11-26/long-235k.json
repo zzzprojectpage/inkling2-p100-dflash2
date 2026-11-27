@@ -1,0 +1,27 @@
+{
+ "chars": 690000,
+ "wall_s": 1474.0,
+ "usage": {
+  "prompt_tokens": 227771,
+  "completion_tokens": 64,
+  "total_tokens": 227835,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ },
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 227771,
+  "prompt_ms": 1468412.2,
+  "prompt_per_token_ms": 6.447,
+  "prompt_per_second": 155.1,
+  "predicted_n": 64,
+  "predicted_ms": 4867.7,
+  "predicted_per_token_ms": 76.058,
+  "predicted_per_second": 13.1,
+  "draft_n": 43,
+  "draft_n_accepted": 33
+ },
+ "answer": null,
+ "found": false
+}
